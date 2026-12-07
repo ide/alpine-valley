@@ -76,13 +76,79 @@ struct MetalValleyView: UIViewRepresentable {
     @ObservedObject var controller: ValleyController
     var onUserInteraction: () -> Void
 
-    func makeUIView(context: Context) -> ValleyMetalUIView {
-        let view = ValleyMetalUIView(controller: controller, onUserInteraction: onUserInteraction)
-        controller.metalView = view
-        return view
+    func makeUIView(context: Context) -> ValleyContainerUIView {
+        let container = ValleyContainerUIView(controller: controller, onUserInteraction: onUserInteraction)
+        controller.metalView = container.metalView
+        return container
     }
 
-    func updateUIView(_ uiView: ValleyMetalUIView, context: Context) {}
+    func updateUIView(_ uiView: ValleyContainerUIView, context: Context) {}
+}
+
+/// Hosts the leaf CAMetalLayer view with a sibling transparent thumb-ring overlay so
+/// CAMetalLayer never carries sublayers (preserving Metal direct-to-display scanout).
+final class ValleyContainerUIView: UIView {
+    let metalView: ValleyMetalUIView
+    private let thumbOverlay = ThumbRingOverlayView()
+
+    init(controller: ValleyController, onUserInteraction: @escaping () -> Void) {
+        metalView = ValleyMetalUIView(
+            controller: controller,
+            thumbOverlay: thumbOverlay,
+            onUserInteraction: onUserInteraction
+        )
+        super.init(frame: .zero)
+        backgroundColor = .black
+        metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        thumbOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(metalView)
+        addSubview(thumbOverlay)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        metalView.frame = bounds
+        thumbOverlay.frame = bounds
+    }
+}
+
+final class ThumbRingOverlayView: UIView {
+    private let ringOuter = CAShapeLayer()
+    private let ringThumb = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        isHidden = true
+
+        ringOuter.fillColor = UIColor.white.withAlphaComponent(0.06).cgColor
+        ringOuter.strokeColor = UIColor.white.withAlphaComponent(0.32).cgColor
+        ringOuter.lineWidth = 1.5
+        layer.addSublayer(ringOuter)
+
+        ringThumb.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
+        layer.addSublayer(ringThumb)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func show(origin: CGPoint, current: CGPoint) {
+        isHidden = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let r: CGFloat = 52
+        ringOuter.path = UIBezierPath(ovalIn: CGRect(x: origin.x - r, y: origin.y - r, width: r * 2, height: r * 2)).cgPath
+        let tr: CGFloat = 18
+        ringThumb.path = UIBezierPath(ovalIn: CGRect(x: current.x - tr, y: current.y - tr, width: tr * 2, height: tr * 2)).cgPath
+        CATransaction.commit()
+    }
+
+    func hide() {
+        isHidden = true
+    }
 }
 
 /// Full-bleed CAMetalLayer UIView driven by CADisplayLink with natural Walk & Fly touch controls:
@@ -93,7 +159,11 @@ struct MetalValleyView: UIViewRepresentable {
 final class ValleyMetalUIView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
+    /// Cap Metal backing pixels so large unfolded displays keep the same crisp GPU budget as folded.
+    private static let maxDisplayPixels: CGFloat = 1_150_000.0
+
     private let controller: ValleyController
+    private weak var thumbOverlay: ThumbRingOverlayView?
     private let onUserInteraction: () -> Void
 
     private var handle: OpaquePointer?
@@ -108,6 +178,8 @@ final class ValleyMetalUIView: UIView {
     private let renderBusyLock = NSLock()
     private var isRendering: Bool = false
     private var pendingResize: (UInt32, UInt32)?
+    private var pendingLookDx: Float = 0
+    private var pendingLookDy: Float = 0
 
     // Touch tracking (supports simultaneous move thumb + look thumb seamlessly!)
     private var moveTouch: UITouch?
@@ -121,18 +193,19 @@ final class ValleyMetalUIView: UIView {
     private var flyVertInput: Float = 0.0
     private var autoGlide: Bool = false
 
-    // Subtle floating thumb-ring indicator (only visible while walking/gliding with left thumb)
-    private let ringOuter = CAShapeLayer()
-    private let ringThumb = CAShapeLayer()
-
     // Optional CoreMotion gentle gyro look
     private let motionManager = CMMotionManager()
     private var gyroEnabled: Bool = false
     private var gyroRefYaw: Double?
     private var gyroRefPitch: Double?
 
-    init(controller: ValleyController, onUserInteraction: @escaping () -> Void) {
+    init(
+        controller: ValleyController,
+        thumbOverlay: ThumbRingOverlayView,
+        onUserInteraction: @escaping () -> Void
+    ) {
         self.controller = controller
+        self.thumbOverlay = thumbOverlay
         self.onUserInteraction = onUserInteraction
         super.init(frame: .zero)
         isMultipleTouchEnabled = true
@@ -142,8 +215,6 @@ final class ValleyMetalUIView: UIView {
             metalLayer.contentsScale = min(UIScreen.main.nativeScale, 2.0)
             metalLayer.isOpaque = true
         }
-
-        setupThumbRing()
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap))
         doubleTap.numberOfTapsRequired = 2
@@ -158,6 +229,13 @@ final class ValleyMetalUIView: UIView {
         nc.addObserver(self, selector: #selector(handleDisplayEnvironmentChanged), name: .NSProcessInfoPowerStateDidChange, object: nil)
         nc.addObserver(self, selector: #selector(handleDisplayEnvironmentChanged), name: UIApplication.didBecomeActiveNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleDisplayEnvironmentChanged), name: UIScreen.modeDidChangeNotification, object: nil)
+    }
+
+    private func effectiveScale(for size: CGSize) -> CGFloat {
+        let native = window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        let area = max(size.width * size.height, 1.0)
+        let budgetScale = sqrt(Self.maxDisplayPixels / area)
+        return max(1.0, min(native, 2.0, budgetScale))
     }
 
     private func currentDisplayMaxFps() -> Int {
@@ -190,18 +268,6 @@ final class ValleyMetalUIView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    private func setupThumbRing() {
-        ringOuter.fillColor = UIColor.white.withAlphaComponent(0.06).cgColor
-        ringOuter.strokeColor = UIColor.white.withAlphaComponent(0.32).cgColor
-        ringOuter.lineWidth = 1.5
-        ringOuter.opacity = 0
-        layer.addSublayer(ringOuter)
-
-        ringThumb.fillColor = UIColor.white.withAlphaComponent(0.45).cgColor
-        ringThumb.opacity = 0
-        layer.addSublayer(ringThumb)
-    }
-
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
@@ -214,11 +280,11 @@ final class ValleyMetalUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = min(window?.screen.nativeScale ?? UIScreen.main.nativeScale, 2.0)
+        let scale = effectiveScale(for: bounds.size)
         layer.contentsScale = scale
         updateDisplayLinkFrameRate()
-        let pw = UInt32(max(64, Int(bounds.width * scale)))
-        let ph = UInt32(max(64, Int(bounds.height * scale)))
+        let pw = UInt32(max(64, Int((bounds.width * scale).rounded())))
+        let ph = UInt32(max(64, Int((bounds.height * scale).rounded())))
         if let metalLayer = layer as? CAMetalLayer {
             metalLayer.drawableSize = CGSize(width: CGFloat(pw), height: CGFloat(ph))
         }
@@ -240,9 +306,10 @@ final class ValleyMetalUIView: UIView {
         }
 
         isInitializing = true
-        let scale = min(window?.screen.nativeScale ?? UIScreen.main.nativeScale, 2.0)
-        let pw = UInt32(max(64, Int(bounds.width * scale)))
-        let ph = UInt32(max(64, Int(bounds.height * scale)))
+        let scale = effectiveScale(for: bounds.size)
+        layer.contentsScale = scale
+        let pw = UInt32(max(64, Int((bounds.width * scale).rounded())))
+        let ph = UInt32(max(64, Int((bounds.height * scale).rounded())))
         let viewPtr = Unmanaged.passUnretained(self).toOpaque()
         let vpakPath = vpakUrl.path
         let iblPath = iblUrl.path
@@ -338,11 +405,13 @@ final class ValleyMetalUIView: UIView {
         }
         lastTimestamp = link.timestamp
 
-        var lookDx: Float = 0
-        var lookDy: Float = 0
+        var lookDx: Float = pendingLookDx
+        var lookDy: Float = pendingLookDy
+        pendingLookDx = 0
+        pendingLookDy = 0
         if lookTouch == nil && (abs(lookVel.x) > 1e-4 || abs(lookVel.y) > 1e-4) {
-            lookDx = Float(lookVel.x) * dt
-            lookDy = Float(lookVel.y) * dt
+            lookDx += Float(lookVel.x) * dt
+            lookDy += Float(lookVel.y) * dt
             let damp = CGFloat(exp(-8.5 * dt))
             lookVel.x *= damp
             lookVel.y *= damp
@@ -452,7 +521,7 @@ final class ValleyMetalUIView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let h = handle else { return }
+        guard handle != nil else { return }
         for touch in touches {
             let pt = touch.location(in: self)
             if touch === moveTouch {
@@ -472,11 +541,8 @@ final class ValleyMetalUIView: UIView {
                 let dy = pt.y - lookLast.y
                 lookLast = pt
                 let sens: Float = 0.0052
-                let dYaw = Float(dx) * sens
-                let dPitch = Float(dy) * sens
-                renderQueue.async {
-                    valley_look_delta(h, dYaw, dPitch)
-                }
+                pendingLookDx += Float(dx) * sens
+                pendingLookDy += Float(dy) * sens
                 lookVel = CGPoint(x: dx * CGFloat(sens) * 32.0, y: dy * CGFloat(sens) * 32.0)
             }
         }
@@ -522,20 +588,11 @@ final class ValleyMetalUIView: UIView {
     }
 
     private func showThumbRing(origin: CGPoint, current: CGPoint) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let r: CGFloat = 52
-        ringOuter.path = UIBezierPath(ovalIn: CGRect(x: origin.x - r, y: origin.y - r, width: r * 2, height: r * 2)).cgPath
-        ringOuter.opacity = 1
-        let tr: CGFloat = 18
-        ringThumb.path = UIBezierPath(ovalIn: CGRect(x: current.x - tr, y: current.y - tr, width: tr * 2, height: tr * 2)).cgPath
-        ringThumb.opacity = 1
-        CATransaction.commit()
+        thumbOverlay?.show(origin: origin, current: current)
     }
 
     private func hideThumbRing() {
-        ringOuter.opacity = 0
-        ringThumb.opacity = 0
+        thumbOverlay?.hide()
     }
 
     // --- Controller commands ---

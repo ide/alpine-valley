@@ -275,7 +275,9 @@ struct ValleyContentView: View {
     }
 
     private func wakeHud() {
-        hudDimmed = false
+        if hudDimmed {
+            hudDimmed = false
+        }
         scheduleHudDim()
     }
 

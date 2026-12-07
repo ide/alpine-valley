@@ -206,7 +206,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "exact-game-3d"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-asset",
  "exact-game-clips",
@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "exact-game-asset"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-core",
  "exact-game-derive",
@@ -228,7 +228,7 @@ dependencies = [
 [[package]]
 name = "exact-game-asset-bake"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-asset",
  "exact-game-clips",
@@ -238,7 +238,7 @@ dependencies = [
 [[package]]
 name = "exact-game-clips"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-core",
  "exact-game-data",
@@ -248,7 +248,7 @@ dependencies = [
 [[package]]
 name = "exact-game-clips-indexed"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-asset",
  "exact-game-clips",
@@ -258,7 +258,7 @@ dependencies = [
 [[package]]
 name = "exact-game-core"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-data",
  "exact-game-derive",
@@ -270,12 +270,12 @@ dependencies = [
 [[package]]
 name = "exact-game-data"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 
 [[package]]
 name = "exact-game-derive"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -285,12 +285,12 @@ dependencies = [
 [[package]]
 name = "exact-game-durable"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 
 [[package]]
 name = "exact-game-math"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-data",
  "libm",
@@ -299,7 +299,7 @@ dependencies = [
 [[package]]
 name = "exact-game-post"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-core",
  "exact-game-data",
@@ -310,7 +310,7 @@ dependencies = [
 [[package]]
 name = "exact-game-render-core"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-core",
  "exact-game-math",
@@ -321,7 +321,7 @@ dependencies = [
 [[package]]
 name = "exact-game-store"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-data",
 ]
@@ -329,7 +329,7 @@ dependencies = [
 [[package]]
 name = "exact-game-upscale"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-game-core",
  "exact-game-data",
@@ -339,12 +339,12 @@ dependencies = [
 [[package]]
 name = "exact-gpu-device"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 
 [[package]]
 name = "exact-gpu-manifest"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-gpu-device",
 ]
@@ -352,7 +352,7 @@ dependencies = [
 [[package]]
 name = "exact-gpu-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/expo/exact3.git?rev=7d3a0284c63db4c5da13ffe913915cf9cbc68ad9#7d3a0284c63db4c5da13ffe913915cf9cbc68ad9"
+source = "git+https://github.com/expo/exact3.git?rev=9111ebfa42cc40983a89b25f492c2e2b03e686c9#9111ebfa42cc40983a89b25f492c2e2b03e686c9"
 dependencies = [
  "exact-gpu-device",
  "wgpu",

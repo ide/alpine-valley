@@ -522,14 +522,14 @@ impl Game for LivingValley {
             [fwd.x, fwd.y, fwd.z],
             vfov,
             display_size,
-            2.2,
+            3.0,
         );
         world.query::<&mut LodCluster>().for_each(|mut c| {
-            // Distance-cull small undergrowth clusters beyond 34m so distant grass never burns GPU time
+            // Distance-cull small undergrowth clusters beyond 24m so distant grass never burns GPU time
             if c.material < 0 {
                 let dx = c.center[0] - eye.x;
                 let dz = c.center[2] - eye.z;
-                if dx * dx + dz * dz > (34.0 + c.radius) * (34.0 + c.radius) {
+                if dx * dx + dz * dz > (24.0 + c.radius) * (24.0 + c.radius) {
                     c.active_lod = -1;
                     return;
                 }
@@ -608,9 +608,10 @@ impl Game for LivingValley {
         });
 
         let terrain_handle = Model::named("valley_terrain.glb").0;
+        let rocks_handle = Model::named("valley_rocks.glb").0;
         out.each::<Prop>(read, |_, prop, out| {
             let mut look = ModelLook::of(Model(prop.handle));
-            if prop.handle == terrain_handle {
+            if prop.handle == terrain_handle || prop.handle == rocks_handle {
                 look = look.cast_shadows(false);
             }
             if prop.translucency > 0.0 {
@@ -637,9 +638,11 @@ impl Game for LivingValley {
                 c.lod1_handle
             };
             let mut look = ModelLook::of(Model(handle));
-            // Undergrowth (material < 0) and distant forest clusters skip shadow cascades
-            let dist_r2 = c.center[0] * c.center[0] + c.center[2] * c.center[2];
-            if c.material < 0 || dist_r2 > 38.0 * 38.0 {
+            // Undergrowth (material < 0) and forest clusters beyond shadow range from camera skip shadows
+            let dx = c.center[0] - s.eye[0];
+            let dz = c.center[2] - s.eye[2];
+            let shadow_lim = 28.0 + c.radius;
+            if c.material < 0 || dx * dx + dz * dz > shadow_lim * shadow_lim {
                 look = look.cast_shadows(false);
             }
             if c.translucency > 0.0 {
@@ -666,7 +669,7 @@ impl Game for LivingValley {
 
         // Skinned animated flapping & gliding birds
         out.each::<Bird>(read, |entity, bird, out| {
-            out.look(ModelLook::of(Model(bird.handle)).rim(0.40));
+            out.look(ModelLook::of(Model(bird.handle)).cast_shadows(false).rim(0.40));
             if let Some(playing) = read.get::<Playing>(entity) {
                 out.look(Animate(FrameClips::read(&lib, Playback::Playing(&playing))));
             }

@@ -72,14 +72,20 @@ fn noise3(p: vec3<f32>) -> f32 {
 
 fn fbm_cloud(p: vec3<f32>) -> f32 {
     var v = 0.0;
-    var a = 0.52;
+    var a = 0.54;
     var q = p;
-    for (var i: i32 = 0; i < 4; i = i + 1) {
+    for (var i: i32 = 0; i < 3; i = i + 1) {
         v += a * noise3(q);
         q = q * 2.07 + vec3<f32>(17.1, 9.3, 13.7);
-        a *= 0.49;
+        a *= 0.48;
     }
     return v;
+}
+
+fn fbm_cloud_detail(p: vec3<f32>) -> f32 {
+    let n0 = noise3(p);
+    let n1 = noise3(p * 2.09 + vec3<f32>(11.3, 5.7, 19.1));
+    return n0 * 0.67 + n1 * 0.33;
 }
 
 fn cloud_density(pos: vec3<f32>, t: f32, coverage: f32) -> f32 {
@@ -91,10 +97,25 @@ fn cloud_density(pos: vec3<f32>, t: f32, coverage: f32) -> f32 {
     let wind = vec3<f32>(t * 14.0 + params.sky_mid.w, 0.0, t * 7.0 + params.sky_horizon.w);
     let p_base = (pos + wind) * 0.00038;
     let base = fbm_cloud(p_base);
-    let detail = fbm_cloud(p_base * 2.85 + vec3<f32>(4.2, -1.7, 8.9));
+    let thresh = mix(0.66, 0.40, coverage);
+    if (base < thresh - 0.16) {
+        return 0.0;
+    }
+    let detail = fbm_cloud_detail(p_base * 2.85 + vec3<f32>(4.2, -1.7, 8.9));
     let shape = base * 0.78 + detail * 0.22;
-    let thresh = mix(0.68, 0.42, coverage);
     return smoothstep(thresh, thresh + 0.24, shape) * height_grad;
+}
+
+fn cloud_density_cheap(pos: vec3<f32>, t: f32, coverage: f32) -> f32 {
+    let h_norm = clamp((pos.y - 1350.0) / 1650.0, 0.0, 1.0);
+    let height_grad = smoothstep(0.0, 0.22, h_norm) * smoothstep(1.0, 0.42, h_norm);
+    if (height_grad <= 0.001) {
+        return 0.0;
+    }
+    let wind = vec3<f32>(t * 14.0 + params.sky_mid.w, 0.0, t * 7.0 + params.sky_horizon.w);
+    let base = fbm_cloud((pos + wind) * 0.00038);
+    let thresh = mix(0.66, 0.40, coverage);
+    return smoothstep(thresh, thresh + 0.24, base) * height_grad;
 }
 
 fn hg_phase(cos_t: f32, g: f32) -> f32 {
@@ -199,7 +220,7 @@ fn march_volumetric_clouds(dir: vec3<f32>, light_dir: vec3<f32>, t: f32, coverag
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
-    let steps = 10;
+    let steps = 7;
     let dt = (max_t - t0) / f32(steps);
     let dither = fract(sin(dot(dir.xz * 800.0, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     var cur_t = t0 + dt * dither;
@@ -221,9 +242,8 @@ fn march_volumetric_clouds(dir: vec3<f32>, light_dir: vec3<f32>, t: f32, coverag
         let pos = params.eye_pos.xyz + dir * cur_t;
         let d = cloud_density(pos, t, coverage);
         if (d > 0.004) {
-            let d_s1 = cloud_density(pos + light_dir * 220.0, t, coverage);
-            let d_s2 = cloud_density(pos + light_dir * 680.0, t, coverage);
-            let shadow_od = (d_s1 * 240.0 + d_s2 * 560.0) * 0.0022;
+            let d_s1 = cloud_density_cheap(pos + light_dir * 380.0, t, coverage);
+            let shadow_od = d_s1 * 620.0 * 0.0022;
             let beer = exp(-shadow_od);
             let powder = 1.0 - exp(-d * 6.5);
             let direct = lit_col * (beer * (0.45 + 1.80 * phase * powder) + 0.16 * exp(-shadow_od * 0.25));

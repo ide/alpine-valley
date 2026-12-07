@@ -347,12 +347,13 @@ impl ValleyEngine {
         solids.cull();
         solids.effects();
         solids.translucency();
+        solids.dither_discard(false);
         solids.ibl(env_map);
-        solids.mip_lod_bias(-0.55);
-        solids.anisotropy(8);
+        solids.mip_lod_bias(-0.20);
+        solids.anisotropy(4);
         solids.shape(Shape::sphere(1.0, 8));
         solids.material(Material::new([1.0, 0.72, 0.16]).emissive([135_000.0, 52_000.0, 4_200.0]));
-        solids.shadows(Shadows::new().cascades(2).size(1024).distance(38.0));
+        solids.shadows(Shadows::new().cascades(1).size(768).distance(28.0));
 
         // Opt-in GPU skeletal animation (6 deer + 10 birds)
         let (solids, anim_state) = solids
@@ -419,7 +420,8 @@ impl ValleyEngine {
 
         let preset = match upscale_mode {
             UpscaleMode::Native => QualityPreset::Native,
-            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
+            UpscaleMode::Fsr3 => QualityPreset::Balanced,
+            UpscaleMode::Bilinear => QualityPreset::Quality,
         };
         let cfg = UpscaleConfig::new(display_size, preset);
         let rsize = cfg
@@ -575,7 +577,8 @@ impl ValleyEngine {
         }
         let preset = match self.upscale_mode {
             UpscaleMode::Native => QualityPreset::Native,
-            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
+            UpscaleMode::Fsr3 => QualityPreset::Balanced,
+            UpscaleMode::Bilinear => QualityPreset::Quality,
         };
         let cfg = UpscaleConfig::new([w, h], preset);
         let rsize = cfg.resolve().unwrap().render_size;
@@ -709,7 +712,8 @@ impl ValleyEngine {
         let pre_exposure = exact_game_core::math::powf(2.0, light.exposure_stops);
         let preset = match self.upscale_mode {
             UpscaleMode::Native => QualityPreset::Native,
-            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
+            UpscaleMode::Fsr3 => QualityPreset::Balanced,
+            UpscaleMode::Bilinear => QualityPreset::Quality,
         };
         let mut cfg = UpscaleConfig::new(dsize, preset);
         cfg.pre_exposure = pre_exposure;
@@ -741,6 +745,7 @@ impl ValleyEngine {
             ScheduledPass::color()
                 .named("upscale.color")
                 .target(PassTarget::Linear("upscale.color", rsize))
+                .depth_from(PassTarget::Depth("upscale.depth", rsize))
                 .camera(scene_vp),
         ];
 
@@ -1183,7 +1188,14 @@ pub unsafe extern "C" fn valley_create_gpu_uikit(
             }
         };
         match gpu_res {
-            Ok(gpu) => Box::into_raw(Box::new(ValleyGpu { gpu })),
+            Ok(mut gpu) => {
+                // Enable triple buffering (latency 2 -> maximumDrawableCount = 3 on Metal)
+                // so CPU frame encoding overlaps GPU execution on 120 Hz ProMotion displays.
+                if let Err(e) = gpu.set_window_frame_latency(SurfaceId(0), 2) {
+                    eprintln!("valley_create_gpu_uikit: triple buffering unavailable ({e})");
+                }
+                Box::into_raw(Box::new(ValleyGpu { gpu }))
+            }
             Err((e, _)) => {
                 eprintln!("valley_create_gpu_uikit: WgpuDevice::for_window_color error: {e}");
                 std::ptr::null_mut()
