@@ -522,14 +522,14 @@ impl Game for LivingValley {
             [fwd.x, fwd.y, fwd.z],
             vfov,
             display_size,
-            3.0,
+            2.4,
         );
         world.query::<&mut LodCluster>().for_each(|mut c| {
-            // Distance-cull small undergrowth clusters beyond 24m so distant grass never burns GPU time
+            // Distance-cull small undergrowth clusters beyond 28m so distant grass never burns GPU time
             if c.material < 0 {
                 let dx = c.center[0] - eye.x;
                 let dz = c.center[2] - eye.z;
-                if dx * dx + dz * dz > (24.0 + c.radius) * (24.0 + c.radius) {
+                if dx * dx + dz * dz > (28.0 + c.radius) * (28.0 + c.radius) {
                     c.active_lod = -1;
                     return;
                 }

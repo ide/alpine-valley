@@ -159,8 +159,8 @@ final class ThumbRingOverlayView: UIView {
 final class ValleyMetalUIView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
-    /// Cap Metal backing pixels so large unfolded displays keep the same crisp GPU budget as folded.
-    private static let maxDisplayPixels: CGFloat = 1_150_000.0
+    /// Cap Metal backing pixels at 2.2M so folded stays full 2x Retina and unfolded stays sharp (~1.6x) without hitting 3.4M fill-rate.
+    private static let maxDisplayPixels: CGFloat = 2_200_000.0
 
     private let controller: ValleyController
     private weak var thumbOverlay: ThumbRingOverlayView?

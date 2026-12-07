@@ -349,7 +349,7 @@ impl ValleyEngine {
         solids.translucency();
         solids.dither_discard(false);
         solids.ibl(env_map);
-        solids.mip_lod_bias(-0.20);
+        solids.mip_lod_bias(-0.45);
         solids.anisotropy(4);
         solids.shape(Shape::sphere(1.0, 8));
         solids.material(Material::new([1.0, 0.72, 0.16]).emissive([135_000.0, 52_000.0, 4_200.0]));
@@ -420,8 +420,7 @@ impl ValleyEngine {
 
         let preset = match upscale_mode {
             UpscaleMode::Native => QualityPreset::Native,
-            UpscaleMode::Fsr3 => QualityPreset::Balanced,
-            UpscaleMode::Bilinear => QualityPreset::Quality,
+            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
         };
         let cfg = UpscaleConfig::new(display_size, preset);
         let rsize = cfg
@@ -577,8 +576,7 @@ impl ValleyEngine {
         }
         let preset = match self.upscale_mode {
             UpscaleMode::Native => QualityPreset::Native,
-            UpscaleMode::Fsr3 => QualityPreset::Balanced,
-            UpscaleMode::Bilinear => QualityPreset::Quality,
+            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
         };
         let cfg = UpscaleConfig::new([w, h], preset);
         let rsize = cfg.resolve().unwrap().render_size;
@@ -712,8 +710,7 @@ impl ValleyEngine {
         let pre_exposure = exact_game_core::math::powf(2.0, light.exposure_stops);
         let preset = match self.upscale_mode {
             UpscaleMode::Native => QualityPreset::Native,
-            UpscaleMode::Fsr3 => QualityPreset::Balanced,
-            UpscaleMode::Bilinear => QualityPreset::Quality,
+            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
         };
         let mut cfg = UpscaleConfig::new(dsize, preset);
         cfg.pre_exposure = pre_exposure;
@@ -771,7 +768,10 @@ impl ValleyEngine {
             .pass_target_view(ViewId(0), "upscale.depth")
             .expect("upscale.depth view");
 
-        let bg_base = 0xA000 + (self.frame_index % 4096) * 10;
+        // Monotonic bind-group handle indices well above render-core's HANDLE_BASE (1 << 20):
+        // exact-gpu-device permanently retires destroyed indices, so wrapping at 4096 caused
+        // every frame after frame 4096 (~42s / solar noon at ~100 FPS) to be refused.
+        let bg_base = frame_bind_group_base(self.frame_index);
 
         // 1. 24-hour painterly volumetric sky + 3-plane aerial perspective
         let sky_params = DayCycle::to_sky_params(
@@ -900,7 +900,7 @@ impl ValleyEngine {
                     dsize,
                     jitter.jitter_px,
                     pre_exposure,
-                    0.22,
+                    0.26,
                     reset,
                 );
                 self.fsr3
@@ -1056,6 +1056,10 @@ impl ValleyEngine {
         };
         (telem, ldr_bytes)
     }
+}
+
+fn frame_bind_group_base(frame_index: u32) -> u32 {
+    0x4000_0000u32.wrapping_add(frame_index.wrapping_mul(10))
 }
 
 fn diag_log(msg: &str) {
@@ -1406,5 +1410,40 @@ pub unsafe extern "C" fn valley_destroy(handle: *mut ValleyHandle) {
     if !handle.is_null() {
         let mut h = unsafe { Box::from_raw(handle) };
         let _ = h.engine.gpu.take_window(SurfaceId(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_bind_group_handles_never_wrap_at_4096_or_collide_with_renderer() {
+        let f0 = frame_bind_group_base(0);
+        let f4096 = frame_bind_group_base(4096);
+        let f100k = frame_bind_group_base(100_000);
+        assert!(f0 >= 0x4000_0000);
+        assert_ne!(f0, f4096);
+        assert_eq!(f4096, f0 + 4096 * 10);
+        assert_eq!(f100k, f0 + 100_000 * 10);
+    }
+
+    #[test]
+    fn day_cycle_is_finite_across_all_24_hours_including_solar_noon() {
+        for step in 0..=480 {
+            let hour = (step as f32) * 0.05;
+            let l = DayCycle::evaluate(hour);
+            for v in l
+                .key_dir
+                .into_iter()
+                .chain(l.sun_dir)
+                .chain(l.moon_dir)
+                .chain(l.sky_zenith)
+                .chain(l.sky_horizon)
+                .chain([l.key_lux, l.exposure_stops, l.sun_vis, l.moon_vis])
+            {
+                assert!(v.is_finite(), "non-finite DayLighting at hour={hour}: {v}");
+            }
+        }
     }
 }
