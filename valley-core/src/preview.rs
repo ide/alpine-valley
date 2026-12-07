@@ -115,11 +115,22 @@ fn main() {
 
     if args.iter().any(|a| a == "--profile") {
         let size = [786u32, 1704u32]; // 2x Retina iPhone display (524x1136 FSR3 Quality render)
-        let gpu = pollster::block_on(WgpuDevice::new(Capabilities::TEXTURE_COMPRESSION_ASTC))
-            .expect("headless gpu");
+        let (gpu, has_timestamps) = match pollster::block_on(WgpuDevice::new(
+            Capabilities::TEXTURE_COMPRESSION_ASTC | Capabilities::TIMESTAMP_QUERIES,
+        )) {
+            Ok(gpu) => (gpu, true),
+            Err(_) => (
+                pollster::block_on(WgpuDevice::new(Capabilities::TEXTURE_COMPRESSION_ASTC))
+                    .expect("headless gpu"),
+                false,
+            ),
+        };
         let t0 = std::time::Instant::now();
         let mut engine = ValleyEngine::new(vpak, ibl, size, gpu, false).expect("ValleyEngine::new");
-        println!("STARTUP_MS: {:.1}", t0.elapsed().as_secs_f64() * 1000.0);
+        println!(
+            "STARTUP_MS: {:.1} (gpu_timestamps={has_timestamps})",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
         engine.state.time_paused = true;
         engine.state.hour = 9.4;
         for f in 0..30 {
@@ -137,6 +148,31 @@ fn main() {
                     engine.streaming_complete(),
                     telem.river_occlusion
                 );
+            }
+        }
+        if has_timestamps {
+            let times = engine.drain_pass_times();
+            let total_ns: u64 = times.iter().filter_map(|(_, ns)| *ns).sum();
+            println!(
+                "GPU_PASS_TIMESTAMPS ({} passes, total={:.3}ms):",
+                times.len(),
+                total_ns as f64 / 1_000_000.0
+            );
+            for (pass, ns) in times {
+                let label = match *pass {
+                    898 => "sky_atmo",
+                    899 => "water",
+                    900 => "cam_mv",
+                    901 => "fsr3_prep",
+                    902 => "fsr3_accum",
+                    903 => "fsr3_rcas",
+                    910 => "tonemap",
+                    _ => "scene_pass",
+                };
+                match ns {
+                    Some(v) => println!("  pass {:>3} ({label:<10}): {:.3}ms", pass, *v as f64 / 1_000_000.0),
+                    None => println!("  pass {:>3} ({label:<10}): unavailable", pass),
+                }
             }
         }
         return;

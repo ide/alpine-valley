@@ -21,13 +21,13 @@ use exact_game_render_core::{PassTarget, Renderer, ScheduledPass};
 use exact_game_upscale::{
     invert_mat4, BilinearPass, CameraMotionPass, ComputePassHandles, EdrToneMapPass,
     FilmicToneMapPass, Fsr3FrameBindings, Fsr3Params, Fsr3Pass, Fsr3PipelineHandles,
-    HistoryTracker, JitterFrame, QualityPreset, UpscaleConfig,
+    HistoryTracker, JitterFrame, QualityPreset, ToneMapGrading, UpscaleConfig,
 };
 use exact_gpu_device::{
     Capabilities, Command, Device, Format, Frame, Handle, PresentTarget, ReplyBody, SampleCount,
     Size as GpuSize, SubmissionId, SurfaceId, Texture, TextureDesc, TextureUsage, TextureView,
 };
-use exact_gpu_wgpu::{WgpuDevice, Windows};
+use exact_gpu_wgpu::{WgpuDevice, WindowColor, Windows};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
@@ -250,6 +250,7 @@ pub struct ValleyEngine {
     smooth_ms: f32,
     accum_sec: f32,
     pending_reset: bool,
+    last_pass_times: Vec<(u32, Option<u64>)>,
     pub state: ValleyState,
 }
 
@@ -347,6 +348,7 @@ impl ValleyEngine {
         solids.translucency();
         solids.ibl(env_map);
         solids.mip_lod_bias(-0.55);
+        solids.anisotropy(8);
         solids.shape(Shape::sphere(1.0, 8));
         solids.material(Material::new([1.0, 0.72, 0.16]).emissive([135_000.0, 52_000.0, 4_200.0]));
         solids.shadows(Shadows::new().cascades(2).size(1024).distance(38.0));
@@ -468,7 +470,7 @@ impl ValleyEngine {
 
         let mut gpu = gpu;
         gpu.submit(SubmissionId(1), &setup);
-        wait_committed(&mut gpu, false);
+        wait_committed(&mut gpu, false, None);
         eprintln!(
             "VALLEY: engine ready in {:.0}ms (display={}x{}, render={}x{})",
             t_load.elapsed().as_secs_f64() * 1000.0,
@@ -509,8 +511,31 @@ impl ValleyEngine {
             smooth_ms: 16.6,
             accum_sec: 0.0,
             pending_reset: true,
+            last_pass_times: Vec::new(),
             state: initial_state,
         })
+    }
+
+    /// Returns the most recent hardware GPU pass timings (`(pass_id, Option<nanos>)`) collected
+    /// when `Capabilities::TIMESTAMP_QUERIES` is enabled on the `WgpuDevice`.
+    pub fn last_pass_times(&self) -> &[(u32, Option<u64>)] {
+        &self.last_pass_times
+    }
+
+    /// Polls the GPU briefly to drain any asynchronous `PassTime` replies from the latest frame.
+    pub fn drain_pass_times(&mut self) -> &[(u32, Option<u64>)] {
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while self.last_pass_times.is_empty() && Instant::now() < deadline {
+            for reply in self.gpu.poll() {
+                if let ReplyBody::PassTime { pass, nanos } = reply.body {
+                    self.last_pass_times.push((pass, nanos));
+                }
+            }
+            if self.last_pass_times.is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        &self.last_pass_times
     }
 
     /// Returns `true` once all progressive asset groups (`start`, `forest`, `undergrowth`) are
@@ -568,7 +593,7 @@ impl ValleyEngine {
         self.targets = DynamicTargets::create(rsize, [w, h], is_edr, next_gen, &mut frame.commands);
         self.submission_id += 1;
         self.gpu.submit(SubmissionId(self.submission_id), &frame);
-        let _ = wait_committed(&mut self.gpu, false);
+        let _ = wait_committed(&mut self.gpu, false, None);
         if self.windowed {
             let _ = self.gpu.resize(
                 SurfaceId(0),
@@ -905,14 +930,16 @@ impl ValleyEngine {
         };
 
         // 4. Painterly Filmic tone mapping (SDR sRGB8) or Extended Dynamic Range (EDR float16)
+        let grading = ToneMapGrading::painterly();
         match self.output_mode {
             OutputMode::Sdr => {
                 self.tonemap
                     .as_ref()
                     .expect("SDR FilmicToneMapPass")
-                    .emit_dispatch(
+                    .emit_dispatch_graded(
                         dsize,
                         light.exposure_stops,
+                        &grading,
                         Handle::new(bg_base + 4, 1),
                         tonemap_src,
                         self.targets.view[T_FINAL_OUT],
@@ -926,10 +953,11 @@ impl ValleyEngine {
                 self.edr_tonemap
                     .as_ref()
                     .expect("EDR EdrToneMapPass")
-                    .emit_dispatch(
+                    .emit_dispatch_graded(
                         dsize,
                         light.exposure_stops,
                         headroom.clamp(1.0, 16.0),
+                        &grading,
                         Handle::new(bg_base + 4, 1),
                         tonemap_src,
                         self.targets.view[T_FINAL_OUT],
@@ -965,11 +993,15 @@ impl ValleyEngine {
             eprintln!("VALLEY: submitted frame {} in {:.1}ms", self.frame_index, t0.elapsed().as_secs_f32() * 1000.0);
         }
 
+        self.last_pass_times.clear();
         let ldr_bytes = if readback_ldr {
-            wait_committed(&mut self.gpu, true)
+            wait_committed(&mut self.gpu, true, Some(&mut self.last_pass_times))
         } else {
             for reply in self.gpu.poll() {
                 match reply.body {
+                    ReplyBody::PassTime { pass, nanos } => {
+                        self.last_pass_times.push((pass, nanos));
+                    }
                     ReplyBody::Refused(r) => diag_log(&format!("VALLEY_GPU_REFUSED: {r:?}")),
                     ReplyBody::Fault {
                         command_index,
@@ -1028,7 +1060,11 @@ fn diag_log(msg: &str) {
     eprintln!("{msg}");
 }
 
-fn wait_committed(gpu: &mut WgpuDevice, expect_readback: bool) -> Option<Vec<u8>> {
+fn wait_committed(
+    gpu: &mut WgpuDevice,
+    expect_readback: bool,
+    mut pass_times: Option<&mut Vec<(u32, Option<u64>)>>,
+) -> Option<Vec<u8>> {
     let deadline = Instant::now() + std::time::Duration::from_secs(20);
     let mut committed = false;
     let mut readback = None;
@@ -1048,7 +1084,11 @@ fn wait_committed(gpu: &mut WgpuDevice, expect_readback: bool) -> Option<Vec<u8>
                     diag_log(&format!("VALLEY_GPU_FAULT cmd={command_index:?}: {reason}"));
                     committed = true;
                 }
-                ReplyBody::PassTime { .. } => {}
+                ReplyBody::PassTime { pass, nanos } => {
+                    if let Some(out) = pass_times.as_deref_mut() {
+                        out.push((pass, nanos));
+                    }
+                }
                 other => {
                     diag_log(&format!("VALLEY_GPU_OTHER: {other:?}"));
                 }
@@ -1119,18 +1159,35 @@ pub unsafe extern "C" fn valley_create_gpu_uikit(
                 return std::ptr::null_mut();
             }
         };
-        match pollster::block_on(WgpuDevice::for_window(
+        let size = GpuSize {
+            width: w,
+            height: h,
+        };
+        let gpu_res = match pollster::block_on(WgpuDevice::for_window_color(
             surface,
             SurfaceId(0),
-            GpuSize {
-                width: w,
-                height: h,
-            },
+            size,
             Capabilities::TEXTURE_COMPRESSION_ASTC,
+            WindowColor::Hdr,
         )) {
+            Ok(gpu) => Ok(gpu),
+            Err((hdr_err, surface)) => {
+                eprintln!(
+                    "valley_create_gpu_uikit: HDR surface unavailable ({hdr_err}), falling back to SDR"
+                );
+                pollster::block_on(WgpuDevice::for_window_color(
+                    *surface,
+                    SurfaceId(0),
+                    size,
+                    Capabilities::TEXTURE_COMPRESSION_ASTC,
+                    WindowColor::Sdr,
+                ))
+            }
+        };
+        match gpu_res {
             Ok(gpu) => Box::into_raw(Box::new(ValleyGpu { gpu })),
             Err((e, _)) => {
-                eprintln!("valley_create_gpu_uikit: WgpuDevice::for_window error: {e}");
+                eprintln!("valley_create_gpu_uikit: WgpuDevice::for_window_color error: {e}");
                 std::ptr::null_mut()
             }
         }
@@ -1180,10 +1237,25 @@ pub unsafe extern "C" fn valley_create_from_gpu(
     let w = width.clamp(64, 4096);
     let h = height.clamp(64, 4096);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        match ValleyEngine::new(Path::new(&vpak), Path::new(&ibl), [w, h], gpu_box.gpu, true) {
+        let output_mode = if gpu_box.gpu.window_is_hdr(SurfaceId(0)) {
+            eprintln!("VALLEY: live OLED EDR surface active (Rgba16Float)");
+            OutputMode::Edr { headroom: 1.0 }
+        } else {
+            eprintln!("VALLEY: SDR surface active (Rgba8Unorm)");
+            OutputMode::Sdr
+        };
+        match ValleyEngine::new_with_options(
+            Path::new(&vpak),
+            Path::new(&ibl),
+            [w, h],
+            gpu_box.gpu,
+            true,
+            UpscaleMode::Fsr3,
+            output_mode,
+        ) {
             Ok(engine) => Box::into_raw(Box::new(ValleyHandle { engine })),
             Err(e) => {
-                eprintln!("valley_create_from_gpu: ValleyEngine::new error: {e}");
+                eprintln!("valley_create_from_gpu: ValleyEngine::new_with_options error: {e}");
                 std::ptr::null_mut()
             }
         }
@@ -1305,6 +1377,15 @@ pub unsafe extern "C" fn valley_set_gyro(
     if let Some(h) = unsafe { handle.as_mut() } {
         h.engine.state.gyro_yaw = yaw_offset.clamp(-0.65, 0.65);
         h.engine.state.gyro_pitch = pitch_offset.clamp(-0.45, 0.45);
+    }
+}
+
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_set_edr_headroom(handle: *mut ValleyHandle, headroom: f32) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.set_edr_headroom(headroom);
     }
 }
 

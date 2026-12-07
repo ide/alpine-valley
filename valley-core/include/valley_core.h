@@ -112,6 +112,9 @@ void valley_set_time_paused(ValleyHandle *handle, bool paused);
 /// Sets gentle CoreMotion gyro look offset (radians).
 void valley_set_gyro(ValleyHandle *handle, float yaw_offset, float pitch_offset);
 
+/// Updates live display EDR headroom multiplier (>= 1.0) on HDR/EDR-capable screens.
+void valley_set_edr_headroom(ValleyHandle *handle, float headroom);
+
 /// Destroys the engine and releases Metal resources cleanly.
 void valley_destroy(ValleyHandle *handle);
 

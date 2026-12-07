@@ -131,8 +131,6 @@ final class ValleyMetalUIView: UIView {
 
         if let metalLayer = layer as? CAMetalLayer {
             metalLayer.contentsScale = min(UIScreen.main.nativeScale, 2.0)
-            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
-            metalLayer.pixelFormat = .bgra8Unorm
             metalLayer.isOpaque = true
         }
 
@@ -308,6 +306,7 @@ final class ValleyMetalUIView: UIView {
         let fwd: Float = moveTouch != nil ? Float(moveInput.y) : (autoGlide ? 0.62 : 0.0)
         let right: Float = moveTouch != nil ? Float(moveInput.x) : 0.0
         let up: Float = flyVertInput
+        let edrHeadroom = Float(window?.screen.currentEDRHeadroom ?? UIScreen.main.currentEDRHeadroom)
 
         renderQueue.async { [weak self] in
             guard let self else { return }
@@ -320,6 +319,7 @@ final class ValleyMetalUIView: UIView {
             if let gdy = gyroDy, let gdp = gyroDp {
                 valley_set_gyro(h, gdy, gdp)
             }
+            valley_set_edr_headroom(h, edrHeadroom)
             valley_set_move(h, fwd, right, up)
 
             var telem = ValleyFrameTelemetry()
