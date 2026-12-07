@@ -12,15 +12,15 @@ name = "valley-preview"
 path = "src/preview.rs"
 
 [dependencies]
-exact-game-3d = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-game-asset = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-game-clips = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-game-core = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-game-post = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-game-render-core = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-game-upscale = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-gpu-device = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
-exact-gpu-wgpu = { git = "https://github.com/expo/exact3.git", rev = "9111ebfa42cc40983a89b25f492c2e2b03e686c9" }
+exact-game-3d = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-game-asset = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-game-clips = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-game-core = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-game-post = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-game-render-core = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-game-upscale = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-gpu-device = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
+exact-gpu-wgpu = { git = "https://github.com/expo/exact3.git", rev = "515e4ace84ca82f8c4d89a11b292859b4196b912" }
 pollster = "0.4"
 raw-window-handle = "0.6"
 lz4_flex = "0.11"

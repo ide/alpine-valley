@@ -24,8 +24,9 @@ use exact_game_upscale::{
     HistoryTracker, JitterFrame, QualityPreset, ToneMapGrading, UpscaleConfig,
 };
 use exact_gpu_device::{
-    Capabilities, Command, Device, Format, Frame, Handle, PresentTarget, ReplyBody, SampleCount,
-    Size as GpuSize, SubmissionId, SurfaceId, Texture, TextureDesc, TextureUsage, TextureView,
+    BindGroup, Capabilities, Command, Device, Format, Frame, Handle, Kind, PresentTarget,
+    ReplyBody, SampleCount, Size as GpuSize, SubmissionId, SurfaceId, Texture, TextureDesc,
+    TextureUsage, TextureView,
 };
 use exact_gpu_wgpu::{WgpuDevice, WindowColor, Windows};
 use std::collections::VecDeque;
@@ -223,6 +224,48 @@ pub enum OutputMode {
 const STARTUP_UPLOAD_CHUNK_BYTES: u32 = 16 * 1024 * 1024;
 const STREAM_FRAME_UPLOAD_BUDGET_BYTES: u32 = 8 * 1024 * 1024;
 
+/// Persistent compute bind groups reused across frames until render/display targets change.
+/// Eliminates per-frame `CreateBindGroup`/`Destroy` churn and `ResourceTable::retired` growth.
+struct CachedPassBindGroups {
+    color_view: Handle<TextureView>,
+    depth_view: Handle<TextureView>,
+    targets_gen: u32,
+    sky_bg: Handle<BindGroup>,
+    water_bg: Handle<BindGroup>,
+    cam_mv_bg: Option<Handle<BindGroup>>,
+    bilinear_bg: Option<Handle<BindGroup>>,
+    /// Two ping-pong FSR3 bind-group triples: `[0]` for `hist_flip == false`, `[1]` for `true`.
+    fsr3_bgs: Option<[[Handle<BindGroup>; 3]; 2]>,
+    tonemap_bg: Handle<BindGroup>,
+}
+
+impl CachedPassBindGroups {
+    fn destroy(&self, commands: &mut Vec<Command>) {
+        let mut drop_bg = |h: Handle<BindGroup>| {
+            commands.push(Command::Destroy(
+                Kind::BindGroup,
+                Handle::new(h.index, h.generation),
+            ));
+        };
+        drop_bg(self.sky_bg);
+        drop_bg(self.water_bg);
+        if let Some(h) = self.cam_mv_bg {
+            drop_bg(h);
+        }
+        if let Some(h) = self.bilinear_bg {
+            drop_bg(h);
+        }
+        if let Some(sets) = self.fsr3_bgs {
+            for set in sets {
+                for h in set {
+                    drop_bg(h);
+                }
+            }
+        }
+        drop_bg(self.tonemap_bg);
+    }
+}
+
 pub struct ValleyEngine {
     gpu: WgpuDevice,
     sim: Sim,
@@ -242,6 +285,8 @@ pub struct ValleyEngine {
     output_mode: OutputMode,
     upscale_mode: UpscaleMode,
     targets: DynamicTargets,
+    cached_bgs: Option<CachedPassBindGroups>,
+    next_bg_index: u32,
     history: HistoryTracker,
     prev_vp: [f32; 16],
     hist_flip: bool,
@@ -499,6 +544,8 @@ impl ValleyEngine {
             output_mode,
             upscale_mode,
             targets,
+            cached_bgs: None,
+            next_bg_index: 0x4000_0000,
             history: HistoryTracker::default(),
             prev_vp,
             hist_flip: false,
@@ -585,6 +632,9 @@ impl ValleyEngine {
             commands: Vec::new(),
             bytes: Vec::new(),
         };
+        if let Some(bg) = self.cached_bgs.take() {
+            bg.destroy(&mut frame.commands);
+        }
         self.targets.destroy(&mut frame.commands);
         let next_gen = self.targets.generation + 1;
         self.targets = DynamicTargets::create(rsize, [w, h], is_edr, next_gen, &mut frame.commands);
@@ -768,10 +818,143 @@ impl ValleyEngine {
             .pass_target_view(ViewId(0), "upscale.depth")
             .expect("upscale.depth view");
 
-        // Monotonic bind-group handle indices well above render-core's HANDLE_BASE (1 << 20):
-        // exact-gpu-device permanently retires destroyed indices, so wrapping at 4096 caused
-        // every frame after frame 4096 (~42s / solar noon at ~100 FPS) to be refused.
-        let bg_base = frame_bind_group_base(self.frame_index);
+        let need_rebuild_bgs = match &self.cached_bgs {
+            Some(c) => {
+                c.color_view != color_view
+                    || c.depth_view != depth_view
+                    || c.targets_gen != self.targets.generation
+            }
+            None => true,
+        };
+        if need_rebuild_bgs {
+            if let Some(old) = self.cached_bgs.take() {
+                old.destroy(&mut frame.commands);
+            }
+            let mut alloc_bg = || {
+                let h = Handle::new(self.next_bg_index, 1);
+                self.next_bg_index = self.next_bg_index.wrapping_add(1);
+                h
+            };
+            let sky_bg = alloc_bg();
+            self.sky_pass.emit_create_bind_group(
+                sky_bg,
+                color_view,
+                depth_view,
+                self.targets.view[T_SKY_COL],
+                &mut frame.commands,
+            );
+            let water_bg = alloc_bg();
+            self.water_pass.emit_create_bind_group(
+                water_bg,
+                self.targets.view[T_SKY_COL],
+                depth_view,
+                self.targets.view[T_WATER_COL],
+                self.targets.view[T_REACT],
+                &mut frame.commands,
+            );
+            let (cam_mv_bg, bilinear_bg, fsr3_bgs, tonemap_src_view) = match self.upscale_mode {
+                UpscaleMode::Native => (None, None, None, self.targets.view[T_WATER_COL]),
+                UpscaleMode::Bilinear => {
+                    let bi = alloc_bg();
+                    self.bilinear.emit_create_bind_group(
+                        bi,
+                        self.targets.view[T_WATER_COL],
+                        self.targets.view[T_UPSCALED_HDR],
+                        &mut frame.commands,
+                    );
+                    (None, Some(bi), None, self.targets.view[T_UPSCALED_HDR])
+                }
+                UpscaleMode::Fsr3 => {
+                    let mv = alloc_bg();
+                    self.cam_mv.emit_create_bind_group(
+                        mv,
+                        depth_view,
+                        self.targets.view[T_MV],
+                        &mut frame.commands,
+                    );
+                    let set0 = [alloc_bg(), alloc_bg(), alloc_bg()];
+                    let set1 = [alloc_bg(), alloc_bg(), alloc_bg()];
+                    for (flip, set) in [(false, set0), (true, set1)] {
+                        let (hist_in, hist_out, prev_depth, curr_dilated_depth) = if flip {
+                            (
+                                self.targets.view[T_HIST_B],
+                                self.targets.view[T_HIST_A],
+                                self.targets.view[T_DILATED_DEPTH_B],
+                                self.targets.view[T_DILATED_DEPTH_A],
+                            )
+                        } else {
+                            (
+                                self.targets.view[T_HIST_A],
+                                self.targets.view[T_HIST_B],
+                                self.targets.view[T_DILATED_DEPTH_A],
+                                self.targets.view[T_DILATED_DEPTH_B],
+                            )
+                        };
+                        self.fsr3.emit_create_bind_groups(
+                            &Fsr3FrameBindings {
+                                prepare_bg: set[0],
+                                accumulate_bg: set[1],
+                                rcas_bg: set[2],
+                                color: self.targets.view[T_WATER_COL],
+                                depth: depth_view,
+                                motion: self.targets.view[T_MV],
+                                reactive: self.targets.view[T_REACT],
+                                prev_depth,
+                                dilated_mv: self.targets.view[T_DILATED_MV],
+                                dilated_depth: curr_dilated_depth,
+                                history_in: hist_in,
+                                history_out: hist_out,
+                                sharpened_out: self.targets.view[T_UPSCALED_HDR],
+                            },
+                            &mut frame.commands,
+                        );
+                    }
+                    (
+                        Some(mv),
+                        None,
+                        Some([set0, set1]),
+                        self.targets.view[T_UPSCALED_HDR],
+                    )
+                }
+            };
+            let tonemap_bg = alloc_bg();
+            match self.output_mode {
+                OutputMode::Sdr => {
+                    self.tonemap
+                        .as_ref()
+                        .expect("SDR FilmicToneMapPass")
+                        .emit_create_bind_group(
+                            tonemap_bg,
+                            tonemap_src_view,
+                            self.targets.view[T_FINAL_OUT],
+                            &mut frame.commands,
+                        );
+                }
+                OutputMode::Edr { .. } => {
+                    self.edr_tonemap
+                        .as_ref()
+                        .expect("EDR EdrToneMapPass")
+                        .emit_create_bind_group(
+                            tonemap_bg,
+                            tonemap_src_view,
+                            self.targets.view[T_FINAL_OUT],
+                            &mut frame.commands,
+                        );
+                }
+            }
+            self.cached_bgs = Some(CachedPassBindGroups {
+                color_view,
+                depth_view,
+                targets_gen: self.targets.generation,
+                sky_bg,
+                water_bg,
+                cam_mv_bg,
+                bilinear_bg,
+                fsr3_bgs,
+                tonemap_bg,
+            });
+        }
+        let bgs = self.cached_bgs.as_ref().expect("cached pass bind groups");
 
         // 1. 24-hour painterly volumetric sky + 3-plane aerial perspective
         let sky_params = DayCycle::to_sky_params(
@@ -784,9 +967,9 @@ impl ValleyEngine {
             jitter.jitter_ndc,
         );
         self.sky_pass
-            .emit_dispatch_atmosphere(
+            .emit_dispatch_atmosphere_bound(
                 &sky_params,
-                Handle::new(bg_base + 6, 1),
+                bgs.sky_bg,
                 color_view,
                 depth_view,
                 self.targets.view[T_SKY_COL],
@@ -832,9 +1015,9 @@ impl ValleyEngine {
             jitter_ndc: jitter.jitter_ndc,
         };
         self.water_pass
-            .emit_dispatch(
+            .emit_dispatch_bound(
                 &water_params,
-                Handle::new(bg_base + 5, 1),
+                bgs.water_bg,
                 self.targets.view[T_SKY_COL],
                 depth_view,
                 self.targets.view[T_WATER_COL],
@@ -850,10 +1033,10 @@ impl ValleyEngine {
             UpscaleMode::Native => self.targets.view[T_WATER_COL],
             UpscaleMode::Bilinear => {
                 self.bilinear
-                    .emit_dispatch(
+                    .emit_dispatch_bound(
                         rsize,
                         dsize,
-                        Handle::new(bg_base + 1, 1),
+                        bgs.bilinear_bg.expect("bilinear_bg"),
                         self.targets.view[T_WATER_COL],
                         self.targets.view[T_UPSCALED_HDR],
                         901,
@@ -865,13 +1048,13 @@ impl ValleyEngine {
             }
             UpscaleMode::Fsr3 => {
                 self.cam_mv
-                    .emit_dispatch(
+                    .emit_dispatch_bound(
                         rsize,
                         jitter.jitter_ndc,
                         &curr_inv_vp,
                         &self.prev_vp,
                         reset,
-                        Handle::new(bg_base, 1),
+                        bgs.cam_mv_bg.expect("cam_mv_bg"),
                         depth_view,
                         self.targets.view[T_MV],
                         900,
@@ -895,6 +1078,7 @@ impl ValleyEngine {
                         self.targets.view[T_DILATED_DEPTH_B],
                     )
                 };
+                let fsr_set = bgs.fsr3_bgs.expect("fsr3_bgs")[usize::from(self.hist_flip)];
                 let fsr_params = Fsr3Params::new(
                     rsize,
                     dsize,
@@ -904,12 +1088,12 @@ impl ValleyEngine {
                     reset,
                 );
                 self.fsr3
-                    .emit_dispatch(
+                    .emit_dispatch_bound(
                         &fsr_params,
                         &Fsr3FrameBindings {
-                            prepare_bg: Handle::new(bg_base + 1, 1),
-                            accumulate_bg: Handle::new(bg_base + 2, 1),
-                            rcas_bg: Handle::new(bg_base + 3, 1),
+                            prepare_bg: fsr_set[0],
+                            accumulate_bg: fsr_set[1],
+                            rcas_bg: fsr_set[2],
                             color: self.targets.view[T_WATER_COL],
                             depth: depth_view,
                             motion: self.targets.view[T_MV],
@@ -937,11 +1121,11 @@ impl ValleyEngine {
                 self.tonemap
                     .as_ref()
                     .expect("SDR FilmicToneMapPass")
-                    .emit_dispatch_graded(
+                    .emit_dispatch_graded_bound(
                         dsize,
                         light.exposure_stops,
                         &grading,
-                        Handle::new(bg_base + 4, 1),
+                        bgs.tonemap_bg,
                         tonemap_src,
                         self.targets.view[T_FINAL_OUT],
                         910,
@@ -954,12 +1138,12 @@ impl ValleyEngine {
                 self.edr_tonemap
                     .as_ref()
                     .expect("EDR EdrToneMapPass")
-                    .emit_dispatch_graded(
+                    .emit_dispatch_graded_bound(
                         dsize,
                         light.exposure_stops,
                         headroom.clamp(1.0, 16.0),
                         &grading,
-                        Handle::new(bg_base + 4, 1),
+                        bgs.tonemap_bg,
                         tonemap_src,
                         self.targets.view[T_FINAL_OUT],
                         910,
@@ -1056,10 +1240,6 @@ impl ValleyEngine {
         };
         (telem, ldr_bytes)
     }
-}
-
-fn frame_bind_group_base(frame_index: u32) -> u32 {
-    0x4000_0000u32.wrapping_add(frame_index.wrapping_mul(10))
 }
 
 fn diag_log(msg: &str) {
@@ -1416,17 +1596,6 @@ pub unsafe extern "C" fn valley_destroy(handle: *mut ValleyHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn frame_bind_group_handles_never_wrap_at_4096_or_collide_with_renderer() {
-        let f0 = frame_bind_group_base(0);
-        let f4096 = frame_bind_group_base(4096);
-        let f100k = frame_bind_group_base(100_000);
-        assert!(f0 >= 0x4000_0000);
-        assert_ne!(f0, f4096);
-        assert_eq!(f4096, f0 + 4096 * 10);
-        assert_eq!(f100k, f0 + 100_000 * 10);
-    }
 
     #[test]
     fn day_cycle_is_finite_across_all_24_hours_including_solar_noon() {

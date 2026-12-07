@@ -19,9 +19,10 @@ import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT_DIR = os.path.join(REPO_ROOT, "assets", "valley")
-MEADOW_DIR = os.path.join(REPO_ROOT, "assets", "meadow")
-CACHE_DIR = os.path.join(REPO_ROOT, "cache")
+ASSET_ROOT = os.environ.get("VALLEY_ASSET_ROOT", REPO_ROOT)
+OUT_DIR = os.path.join(ASSET_ROOT, "assets", "valley")
+MEADOW_DIR = os.path.join(ASSET_ROOT, "assets", "meadow")
+CACHE_DIR = os.path.join(ASSET_ROOT, "cache")
 
 
 def smoothstep(e0, e1, x):
@@ -1161,11 +1162,11 @@ def build_dense_undergrowth():
     )
 
 
-def make_chiseled_granite_rock(seed=1, radius=1.0, flat_y=0.72):
-    """Build a high-detail chiseled granite boulder (512 tris) with crisp faceted rock cleavage
-    and triplanar box-projected UVs mapped to full 1024x1024 `pbr_rock` (~640 texels/m!)."""
+def make_chiseled_granite_rock(seed=1, radius=1.0, flat_y=0.72, subdiv=3):
+    """Build a high-detail chiseled granite boulder (subdiv=3 -> 1,280 tris for close-up rocks,
+    subdiv=2 -> 320 tris for distant crags) with crisp multi-plane geological cleavage, ridged
+    micro-strata, and triplanar box-projected UVs mapped to full 1024x1024 `pbr_rock`."""
     rng = np.random.default_rng(seed)
-    # Build subdivided icosphere (subdiv=2 -> 320 tris, crisp angular geological silhouette)
     phi = (1.0 + math.sqrt(5.0)) * 0.5
     verts = np.array([
         [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
@@ -1180,7 +1181,7 @@ def make_chiseled_granite_rock(seed=1, radius=1.0, flat_y=0.72):
         (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
     ]
     vlist = verts.tolist()
-    for _ in range(2):
+    for _ in range(subdiv):
         mid_cache = {}
         new_faces = []
         def mid(a, b):
@@ -1196,20 +1197,27 @@ def make_chiseled_granite_rock(seed=1, radius=1.0, flat_y=0.72):
             new_faces.extend([(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)])
         faces = new_faces
     p = np.array(vlist, dtype=np.float32)
-    # Multi-plane geological cleavage + ridged strata displacement for photo-real jagged alpine rock
-    planes = rng.normal(size=(8, 3)).astype(np.float32)
+    # 12-plane geological cleavage + stratified ledges + fine craggy granite ridges
+    n_planes = 12 if subdiv >= 3 else 8
+    planes = rng.normal(size=(n_planes, 3)).astype(np.float32)
     planes /= np.linalg.norm(planes, axis=-1, keepdims=True)
     disp = np.ones(len(p), dtype=np.float32)
-    for k in range(8):
+    for k in range(n_planes):
         d = p @ planes[k]
-        disp -= 0.14 * np.maximum(d - 0.35, 0.0)
-    # Fine craggy ridge noise
-    ang = rng.uniform(0.0, 6.28, size=3)
+        weight = 0.13 if k < 6 else 0.08
+        cutoff = 0.32 if k < 6 else 0.45
+        disp -= weight * np.maximum(d - cutoff, 0.0)
+    # Multi-frequency angular strata & fine fracture creases (visible up close at subdiv=3)
+    ang = rng.uniform(0.0, 6.28, size=6)
     crag = (
-        0.10 * np.sin(p[:, 0] * 4.5 + ang[0]) * np.cos(p[:, 2] * 4.2 + ang[1])
-        + 0.07 * (1.0 - np.abs(np.sin(p[:, 1] * 6.5 + p[:, 0] * 3.8 + ang[2])))
+        0.09 * np.sin(p[:, 0] * 4.5 + ang[0]) * np.cos(p[:, 2] * 4.2 + ang[1])
+        + 0.065 * (1.0 - np.abs(np.sin(p[:, 1] * 6.5 + p[:, 0] * 3.8 + ang[2])))
+        + 0.038 * (1.0 - np.abs(np.sin(p[:, 0] * 11.5 - p[:, 2] * 9.8 + p[:, 1] * 7.2 + ang[3])))
+        + 0.022 * np.sin(p[:, 1] * 16.0 + ang[4]) * np.cos(p[:, 0] * 12.0 + p[:, 2] * 13.0 + ang[5])
     )
-    p = p * ((disp + crag) * radius)[:, None]
+    # Gently flatten upper mossy bench for natural alpine river-worn boulders
+    top_flat = 0.06 * np.maximum(p[:, 1] - 0.55, 0.0)
+    p = p * ((disp + crag - top_flat) * radius)[:, None]
     p[:, 1] *= flat_y
     idx = np.array(faces, dtype=np.uint32).reshape(-1)
     # Compute sharp weighted vertex normals
@@ -1235,16 +1243,18 @@ def make_chiseled_granite_rock(seed=1, radius=1.0, flat_y=0.72):
 
 
 def build_rocks_and_logs():
-    """Build 140 photo-real chiseled 1024px granite boulders, mossy river rocks & cliff crags
-    (660 texels/m!) mapped to full `pbr_rock_diff/nor/arm` so rocks look razor-sharp up close!"""
-    rock_variants = [make_chiseled_granite_rock(seed=10 + k, radius=1.0, flat_y=0.68 + 0.08 * (k % 3)) for k in range(6)]
+    """Build 140+ photo-real chiseled 1024px granite boulders, mossy river rocks & cliff crags:
+    high-subdivision (1,280 tris each) up close along riverbanks/stream/outcrops and lean 320-tri
+    variants for distant slopes."""
+    rock_hi = [make_chiseled_granite_rock(seed=10 + k, radius=1.0, flat_y=0.68 + 0.08 * (k % 3), subdiv=3) for k in range(6)]
+    rock_lo = [make_chiseled_granite_rock(seed=10 + k, radius=1.0, flat_y=0.68 + 0.08 * (k % 3), subdiv=2) for k in range(6)]
 
     ps_r, ns_r, us_r, cs_r, ixs_r = [], [], [], [], []
     off_r = 0
 
-    def add_rock(x, y, z, yaw, sx, sy, sz, v):
+    def add_rock(x, y, z, yaw, sx, sy, sz, v, high_detail=True):
         nonlocal off_r
-        p, n, u, c, ix = rock_variants[v % 6]
+        p, n, u, c, ix = (rock_hi if high_detail else rock_lo)[v % 6]
         cy, syaw = math.cos(yaw), math.sin(yaw)
         rot = np.array([[cy, 0.0, syaw], [0.0, 1.0, 0.0], [-syaw, 0.0, cy]], dtype=np.float32)
         sc = np.array([sx, sy, sz], dtype=np.float32)
@@ -1302,7 +1312,7 @@ def build_rocks_and_logs():
         if not (0.8 <= y_center <= 18.0):
             continue
         y = bed_y(x, z, sc * 0.85) - sc * 0.24
-        add_rock(x, y, z, hash_u32(i * 13 + 73) * 6.28, sc * 1.55, sc * 0.68, sc * 1.1, i + 1)
+        add_rock(x, y, z, hash_u32(i * 13 + 73) * 6.28, sc * 1.55, sc * 0.68, sc * 1.1, i + 1, high_detail=(i < 30 or z < 48.0))
 
     images = [{"uri": "pbr_lichen_rock_nor.png"}, {"uri": "pbr_rock_crisp_1k.png"}, {"uri": "pbr_lichen_rock_arm.png"}]
     textures = [{"sampler": 0, "source": k} for k in range(3)]

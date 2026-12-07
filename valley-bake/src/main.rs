@@ -47,12 +47,14 @@ fn load_clusters(dir: &Path, mobile: bool) -> Vec<ClusterInfo> {
         let cx: f32 = p[1].parse().unwrap();
         let cz: f32 = p[3].parse().unwrap();
         // On mobile: skip peripheral undergrowth clusters far behind dense forest (cuts ~280K tris
-        // & ~18 MB from vpak) and use full-crowned LOD1 for background forest clusters (hero
-        // riverbank trees stay LOD0) — dropping ~42 MB of duplicate meshes!
+        // & ~18 MB from vpak). Keep TRUE high-detail LOD0 + LOD1 SSE switching for walkable
+        // valley forest clusters (so close-up tree trunks render full 640-tri photogrammetry
+        // geometry), while far mountain-slope clusters stay lean LOD1.
         if mobile && is_under && (cx.abs() > 21.0 || cz > 34.0) {
             continue;
         }
-        if mobile {
+        let near_walkable_forest = !is_under && cx.abs() <= 26.0 && (-24.0..=28.0).contains(&cz);
+        if mobile && !near_walkable_forest {
             lod0 = lod1.clone();
         }
         out.push(ClusterInfo {

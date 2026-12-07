@@ -28,9 +28,10 @@ REPO_ROOT = os.path.dirname(SCRIPTS_DIR)
 sys.path.insert(0, SCRIPTS_DIR)
 import valley_gen as vg
 
-CACHE = os.path.join(REPO_ROOT, "cache")
+ASSET_ROOT = os.environ.get("VALLEY_ASSET_ROOT", REPO_ROOT)
+CACHE = os.path.join(ASSET_ROOT, "cache")
 CACHE_4K = os.path.join(CACHE, "foliage_4k")
-OUT_DIR = os.path.join(REPO_ROOT, "assets", "valley")
+OUT_DIR = os.path.join(ASSET_ROOT, "assets", "valley")
 
 
 def load_gltf(asset_name):
@@ -550,7 +551,8 @@ def build_photoreal_conifer(
             t_b = int(trunk_tris * 0.60)
         else:
             t_b = int(trunk_tris * 0.12)
-        wp, wn, wu, wi = simplify_mesh(pos, nrm, uv, ix, max(48, t_b), target_error=0.08)
+        err = 0.02 if trunk_tris >= 400 else 0.05
+        wp, wn, wu, wi = simplify_mesh(pos, nrm, uv, ix, max(64, t_b), target_error=err)
         col = np.ones((len(wp), 4), dtype=np.float32)
         base_ao = 0.70 + 0.30 * vg.smoothstep(0.0, 2.5, wp[:, 1])
         col[:, :3] *= base_ao[:, None]
@@ -669,7 +671,7 @@ def build_photoreal_broadleaf(trunk_tris=1600, n_clusters=340, target_height=10.
             continue
         pos, nrm, uv, ix = read_prim(j, buf, pr)
         t_b = int(trunk_tris * (0.48 if "trunk" in mat_name else 0.52))
-        wp, wn, wu, wi = simplify_mesh(pos, nrm, uv, ix, max(160, t_b), target_error=0.06)
+        wp, wn, wu, wi = simplify_mesh(pos, nrm, uv, ix, max(200, t_b), target_error=0.02)
         col = np.ones((len(wp), 4), dtype=np.float32)
         wood_parts.append((wp, wn, wu, col, wi))
 
@@ -757,11 +759,11 @@ def conifer_mats_imgs(style):
 
 def build_photoreal_trees_and_dense_forest():
     print("Building ultra-crisp hero trees & dense 1,550-conifer alpine old-growth forest...")
-    # Hero foreground trees: tight botanical-scale 0.85-1.50m sprays mapped to full 1024x1024 4K scans!
-    fir_hero0 = build_photoreal_conifer("fir_tree_01", 0, 2000, 260, seed=10, target_height=16.5, low_skirt=True, crossed=True, compact_cards=True)
-    fir_hero1 = build_photoreal_conifer("fir_tree_01", 0, 420, 96, seed=20, target_height=16.5, low_skirt=True, crossed=False, bough_scale=1.12)
-    pine_hero0 = build_photoreal_conifer("pine_tree_01", 0, 2000, 250, seed=30, target_height=17.0, low_skirt=True, crossed=True, compact_cards=True)
-    pine_hero1 = build_photoreal_conifer("pine_tree_01", 0, 420, 96, seed=40, target_height=17.0, low_skirt=True, crossed=False, bough_scale=1.12)
+    # Hero foreground trees: high-poly photogrammetry trunks (4,800 tris) + tight botanical-scale sprays!
+    fir_hero0 = build_photoreal_conifer("fir_tree_01", 0, 4800, 260, seed=10, target_height=16.5, low_skirt=True, crossed=True, compact_cards=True)
+    fir_hero1 = build_photoreal_conifer("fir_tree_01", 0, 900, 96, seed=20, target_height=16.5, low_skirt=True, crossed=False, bough_scale=1.12)
+    pine_hero0 = build_photoreal_conifer("pine_tree_01", 0, 4800, 250, seed=30, target_height=17.0, low_skirt=True, crossed=True, compact_cards=True)
+    pine_hero1 = build_photoreal_conifer("pine_tree_01", 0, 900, 96, seed=40, target_height=17.0, low_skirt=True, crossed=False, bough_scale=1.12)
 
     for name, style, geom in [
         ("alpine_fir_lod0.glb", "fir", fir_hero0),
@@ -781,9 +783,9 @@ def build_photoreal_trees_and_dense_forest():
         )
         print(f"wrote {name}: trunk={len(wi)//3:,} + crisp boughs={len(ti)//3:,} tris")
 
-    # Hero broadleaf & golden autumn trees: 340 tight crisp botanical leafy sprays!
+    # Hero broadleaf & golden autumn trees: 4,200-tri sculpted photogrammetry trunk + 340 leafy sprays!
     (bw_p, bw_n, bw_u, bw_c, bw_i), (bl_p, bl_n, bl_u, bl_c, bl_i) = build_photoreal_broadleaf(
-        trunk_tris=1600, n_clusters=340, target_height=10.5, seed=77
+        trunk_tris=4200, n_clusters=340, target_height=10.5, seed=77
     )
     for out_name, leaf_tex in [
         ("broadleaf_lod1.glb", "pr_broad_cluster_diff.png"),
@@ -885,22 +887,22 @@ def build_photoreal_trees_and_dense_forest():
         if placed >= 1350:
             break
 
-    # Sleek, FULL-CROWNED V-arch forest templates (4 tris per bough -> 84 full lush boughs in LOD0,
-    # 58 slightly fuller boughs in LOD1 so distant slopes are lush, thick, unbroken old-growth carpets!)
+    # High-detail photogrammetry trunks in LOD0 (640 tris) for close-up walkable forest clusters,
+    # and clean 220-tri trunks in LOD1 for mid/distant hillsides!
     fir_c0 = [
-        build_photoreal_conifer("fir_tree_01", k, 180, 90, seed=100 + k, target_height=16.0, low_skirt=True, crossed=False, bough_scale=1.10)
+        build_photoreal_conifer("fir_tree_01", k, 640, 90, seed=100 + k, target_height=16.0, low_skirt=True, crossed=False, bough_scale=1.10)
         for k in range(3)
     ]
     fir_c1 = [
-        build_photoreal_conifer("fir_tree_01", k, 72, 60, seed=110 + k, target_height=16.0, low_skirt=True, crossed=False, bough_scale=1.28)
+        build_photoreal_conifer("fir_tree_01", k, 220, 60, seed=110 + k, target_height=16.0, low_skirt=True, crossed=False, bough_scale=1.28)
         for k in range(3)
     ]
     pine_c0 = [
-        build_photoreal_conifer("pine_tree_01", k, 180, 90, seed=120 + k, target_height=16.4, low_skirt=True, crossed=False, bough_scale=1.10)
+        build_photoreal_conifer("pine_tree_01", k, 640, 90, seed=120 + k, target_height=16.4, low_skirt=True, crossed=False, bough_scale=1.10)
         for k in range(3)
     ]
     pine_c1 = [
-        build_photoreal_conifer("pine_tree_01", k, 72, 60, seed=130 + k, target_height=16.4, low_skirt=True, crossed=False, bough_scale=1.28)
+        build_photoreal_conifer("pine_tree_01", k, 220, 60, seed=130 + k, target_height=16.4, low_skirt=True, crossed=False, bough_scale=1.28)
         for k in range(3)
     ]
 
@@ -992,6 +994,7 @@ def build_photoreal_trees_and_dense_forest():
 
 
 if __name__ == "__main__":
-    composite_highres_4k_foliage_textures()
+    if "--trees-only" not in sys.argv:
+        composite_highres_4k_foliage_textures()
     build_photoreal_trees_and_dense_forest()
     print("HIGH-RES 4K-SOURCED FOLIAGE & DENSE 1,550-TREE FOREST BUILT!")

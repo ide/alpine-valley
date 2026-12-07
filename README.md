@@ -1,6 +1,6 @@
 # Alpine Valley
 
-Real-time 3D Alpine Valley demo for iOS and macOS built on [Exact 3](https://github.com/expo/exact3) (`rev = 9111ebfa42cc40983a89b25f492c2e2b03e686c9`), featuring:
+Real-time 3D Alpine Valley demo for iOS and macOS built on [Exact 3](https://github.com/expo/exact3) (`rev = 515e4ace84ca82f8c4d89a11b292859b4196b912`), featuring:
 
 - Capability-gated ASTC block-compressed PBR textures (`exact-game-3d` / `exact-gpu-wgpu`)
 - Image-based lighting (`EnvironmentMap`), negative mip LOD bias, and backlit foliage translucency
@@ -17,7 +17,7 @@ Real-time 3D Alpine Valley demo for iOS and macOS built on [Exact 3](https://git
 ## Prerequisites
 
 - Rust toolchain pinned in `rust-toolchain.toml` (`1.97.0` with `aarch64-apple-ios` and `aarch64-apple-ios-sim` targets)
-- Access to the private `expo/exact3` GitHub repository (pinned via Cargo git dependency at `9111ebfa42cc40983a89b25f492c2e2b03e686c9`)
+- Access to the private `expo/exact3` GitHub repository (pinned via Cargo git dependency at `515e4ace84ca82f8c4d89a11b292859b4196b912`)
 - Python 3 with `numpy`, `pillow`, `requests`, and `trimesh` (for regenerating `assets/valley/` and `valley.ibl`)
 - Xcode + [XcodeGen](https://github.com/yonaskolb/XcodeGen) (for building `ValleyApp` on iOS)
 

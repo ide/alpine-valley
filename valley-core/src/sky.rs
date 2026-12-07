@@ -643,29 +643,15 @@ impl NightSkyCloudsPass {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_dispatch_raw(
+    /// Creates a persistent bind group for [`Self::emit_dispatch_atmosphere_bound`].
+    pub fn emit_create_bind_group(
         &self,
-        params: &SkyAtmosphereParams,
-        blend: f32,
         bind_group: Handle<BindGroup>,
         color_in: Handle<TextureView>,
         depth_in: Handle<TextureView>,
         color_out: Handle<TextureView>,
-        pass_id: u32,
         commands: &mut Vec<Command>,
-        bytes: &mut Vec<u8>,
-    ) -> Result<(), UpscaleError> {
-        let [w, h] = params.render_size;
-        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
-            return Err(UpscaleError::ZeroDimension([w, h]));
-        }
-        let range = push_bytes(bytes, &params.to_bytes(blend));
-        commands.push(Command::WriteBuffer {
-            buffer: self.handles.params_buffer,
-            offset: 0,
-            bytes: range,
-        });
+    ) {
         commands.push(Command::CreateBindGroup(
             bind_group,
             self.handles.bgl,
@@ -692,6 +678,71 @@ impl NightSkyCloudsPass {
                 },
             ],
         ));
+    }
+
+    /// Uploads sky atmosphere parameters and dispatches using a persistent `bind_group`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_dispatch_atmosphere_bound(
+        &self,
+        params: &SkyAtmosphereParams,
+        bind_group: Handle<BindGroup>,
+        color_in: Handle<TextureView>,
+        depth_in: Handle<TextureView>,
+        color_out: Handle<TextureView>,
+        pass_id: u32,
+        commands: &mut Vec<Command>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), UpscaleError> {
+        let [w, h] = params.render_size;
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+            return Err(UpscaleError::ZeroDimension([w, h]));
+        }
+        let range = push_bytes(bytes, &params.to_bytes(1.0));
+        commands.push(Command::WriteBuffer {
+            buffer: self.handles.params_buffer,
+            offset: 0,
+            bytes: range,
+        });
+        let [gx, gy] = [
+            w.div_ceil(SUPPORT_WORKGROUP_SIZE[0]),
+            h.div_ceil(SUPPORT_WORKGROUP_SIZE[1]),
+        ];
+        commands.push(Command::BeginComputePass(ComputePassDesc {
+            reads: vec![color_in, depth_in],
+            writes: vec![color_out],
+            pass: pass_id,
+        }));
+        commands.push(Command::SetComputePipeline(self.handles.pipeline));
+        commands.push(Command::SetComputeBindGroup(0, bind_group));
+        commands.push(Command::DispatchWorkgroups(gx, gy, 1));
+        commands.push(Command::EndComputePass);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dispatch_raw(
+        &self,
+        params: &SkyAtmosphereParams,
+        blend: f32,
+        bind_group: Handle<BindGroup>,
+        color_in: Handle<TextureView>,
+        depth_in: Handle<TextureView>,
+        color_out: Handle<TextureView>,
+        pass_id: u32,
+        commands: &mut Vec<Command>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), UpscaleError> {
+        let [w, h] = params.render_size;
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+            return Err(UpscaleError::ZeroDimension([w, h]));
+        }
+        let range = push_bytes(bytes, &params.to_bytes(blend));
+        commands.push(Command::WriteBuffer {
+            buffer: self.handles.params_buffer,
+            offset: 0,
+            bytes: range,
+        });
+        self.emit_create_bind_group(bind_group, color_in, depth_in, color_out, commands);
         let [gx, gy] = [
             w.div_ceil(SUPPORT_WORKGROUP_SIZE[0]),
             h.div_ceil(SUPPORT_WORKGROUP_SIZE[1]),

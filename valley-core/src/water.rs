@@ -581,29 +581,16 @@ impl DecimaWaterPass {
         ));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn emit_dispatch(
+    /// Creates a persistent bind group for [`Self::emit_dispatch_bound`].
+    pub fn emit_create_bind_group(
         &self,
-        params: &DecimaWaterParams,
         bind_group: Handle<BindGroup>,
         color_in: Handle<TextureView>,
         depth_in: Handle<TextureView>,
         color_out: Handle<TextureView>,
         react_out: Handle<TextureView>,
-        pass_id: u32,
         commands: &mut Vec<Command>,
-        bytes: &mut Vec<u8>,
-    ) -> Result<(), UpscaleError> {
-        let [w, h] = params.render_size;
-        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
-            return Err(UpscaleError::ZeroDimension([w, h]));
-        }
-        let range = push_bytes(bytes, &params.to_bytes());
-        commands.push(Command::WriteBuffer {
-            buffer: self.handles.params_buffer,
-            offset: 0,
-            bytes: range,
-        });
+    ) {
         commands.push(Command::CreateBindGroup(
             bind_group,
             self.handles.bgl,
@@ -634,6 +621,32 @@ impl DecimaWaterPass {
                 },
             ],
         ));
+    }
+
+    /// Uploads water parameters and dispatches using a persistent `bind_group`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_dispatch_bound(
+        &self,
+        params: &DecimaWaterParams,
+        bind_group: Handle<BindGroup>,
+        color_in: Handle<TextureView>,
+        depth_in: Handle<TextureView>,
+        color_out: Handle<TextureView>,
+        react_out: Handle<TextureView>,
+        pass_id: u32,
+        commands: &mut Vec<Command>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), UpscaleError> {
+        let [w, h] = params.render_size;
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+            return Err(UpscaleError::ZeroDimension([w, h]));
+        }
+        let range = push_bytes(bytes, &params.to_bytes());
+        commands.push(Command::WriteBuffer {
+            buffer: self.handles.params_buffer,
+            offset: 0,
+            bytes: range,
+        });
         let [gx, gy] = [
             w.div_ceil(SUPPORT_WORKGROUP_SIZE[0]),
             h.div_ceil(SUPPORT_WORKGROUP_SIZE[1]),
@@ -647,6 +660,38 @@ impl DecimaWaterPass {
         commands.push(Command::SetComputeBindGroup(0, bind_group));
         commands.push(Command::DispatchWorkgroups(gx, gy, 1));
         commands.push(Command::EndComputePass);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_dispatch(
+        &self,
+        params: &DecimaWaterParams,
+        bind_group: Handle<BindGroup>,
+        color_in: Handle<TextureView>,
+        depth_in: Handle<TextureView>,
+        color_out: Handle<TextureView>,
+        react_out: Handle<TextureView>,
+        pass_id: u32,
+        commands: &mut Vec<Command>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), UpscaleError> {
+        let [w, h] = params.render_size;
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+            return Err(UpscaleError::ZeroDimension([w, h]));
+        }
+        self.emit_create_bind_group(bind_group, color_in, depth_in, color_out, react_out, commands);
+        self.emit_dispatch_bound(
+            params,
+            bind_group,
+            color_in,
+            depth_in,
+            color_out,
+            react_out,
+            pass_id,
+            commands,
+            bytes,
+        )?;
         commands.push(Command::Destroy(
             Kind::BindGroup,
             Handle::new(bind_group.index, bind_group.generation),
