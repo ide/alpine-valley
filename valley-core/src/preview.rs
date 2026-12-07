@@ -127,6 +127,10 @@ fn main() {
         };
         let t0 = std::time::Instant::now();
         let mut engine = ValleyEngine::new(vpak, ibl, size, gpu, false).expect("ValleyEngine::new");
+        assert!(
+            engine.streaming_complete(),
+            "all asset groups must be uploaded before frame 0"
+        );
         println!(
             "STARTUP_MS: {:.1} (gpu_timestamps={has_timestamps})",
             t0.elapsed().as_secs_f64() * 1000.0
@@ -141,11 +145,12 @@ fn main() {
             }
             if !(10..25).contains(&f) {
                 println!(
-                    "frame {:02}: wall={:.2}ms smooth={:.2}ms streamed={} river_occ={:.2}",
+                    "frame {:02}: wall={:.2}ms smooth={:.2}ms streamed={} ready={} river_occ={:.2}",
                     f,
                     tf.elapsed().as_secs_f64() * 1000.0,
                     telem.frame_ms,
                     engine.streaming_complete(),
+                    telem.ready,
                     telem.river_occlusion
                 );
             }

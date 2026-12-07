@@ -95,6 +95,7 @@ final class ValleyMetalUIView: UIView {
     private var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
     private var hudTick: Int = 0
+    private var didReportReady: Bool = false
     private let renderQueue = DispatchQueue(label: "com.exact3.valley.render", qos: .userInteractive)
     private let renderBusyLock = NSLock()
     private var isRendering: Bool = false
@@ -331,10 +332,14 @@ final class ValleyMetalUIView: UIView {
             self.renderBusyLock.unlock()
 
             self.hudTick += 1
-            if self.hudTick == 1 || self.hudTick % 12 == 0 {
+            let becameReady = telem.ready && !self.didReportReady
+            if becameReady {
+                self.didReportReady = true
+            }
+            if becameReady || self.hudTick % 12 == 0 {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    if !self.controller.ready {
+                    if becameReady && !self.controller.ready {
                         self.controller.ready = true
                     }
                     self.controller.hour = telem.hour

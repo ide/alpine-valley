@@ -202,6 +202,7 @@ pub struct ValleyFrameTelemetry {
     pub bird_flapping: bool,
     pub deer_walking: bool,
     pub deer_state: u8,
+    pub ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +220,7 @@ pub enum OutputMode {
     Edr { headroom: f32 },
 }
 
-const STARTUP_UPLOAD_BUDGET_BYTES: u32 = 32 * 1024 * 1024;
+const STARTUP_UPLOAD_CHUNK_BYTES: u32 = 16 * 1024 * 1024;
 const STREAM_FRAME_UPLOAD_BUDGET_BYTES: u32 = 8 * 1024 * 1024;
 
 pub struct ValleyEngine {
@@ -372,44 +373,39 @@ impl ValleyEngine {
         populate_living_valley(&mut sim, &pack.clusters, &pack.clips);
 
         let anim_assets = anim_state.assets().clone();
-        // Stream "start" (terrain, rocks, hero trees, fauna) first so frame 0 is immediately
-        // playable, then stream "forest" and "undergrowth" progressively over subsequent frames.
-        let mut pending_arrival = begin_asset_group(
-            &anim_assets,
-            &pack,
-            "start",
-            STARTUP_UPLOAD_BUDGET_BYTES,
-        )?;
-        if let Some(arr) = &mut pending_arrival {
-            let done_immediately = arr
-                .step(&mut renderer)
-                .map_err(|e| format!("arrival.step(start): {e:?}"))?;
-            if done_immediately {
-                pending_arrival = None;
-            } else {
-                arr.bound(STREAM_FRAME_UPLOAD_BUDGET_BYTES);
-            }
-        }
-        let mut pending_groups = VecDeque::from(["forest", "undergrowth"]);
-        let mut pack_holder = Some(pack);
-        if pending_arrival.is_none() {
-            while let Some(next_group) = pending_groups.pop_front() {
-                if let Some(pack_ref) = &pack_holder
-                    && let Some(arr) = begin_asset_group(
-                        &anim_assets,
-                        pack_ref,
-                        next_group,
-                        STREAM_FRAME_UPLOAD_BUDGET_BYTES,
-                    )?
-                {
-                    pending_arrival = Some(arr);
-                    break;
+        let mut gpu = gpu;
+        let mut submission_id: u64 = 0;
+
+        // Upload all baked asset groups ("start", "forest", "undergrowth") in bounded 16 MB
+        // chunks before presenting frame 0 so no placeholder cuboids are ever visible on launch.
+        for group_name in ["start", "forest", "undergrowth"] {
+            if let Some(mut arr) = begin_asset_group(
+                &anim_assets,
+                &pack,
+                group_name,
+                STARTUP_UPLOAD_CHUNK_BYTES,
+            )? {
+                loop {
+                    let done = arr
+                        .step(&mut renderer)
+                        .map_err(|e| format!("arrival.step({group_name}): {e:?}"))?;
+                    let upload = renderer.upload();
+                    if !upload.commands.is_empty() {
+                        submission_id += 1;
+                        gpu.submit(SubmissionId(submission_id), &upload);
+                        wait_committed(&mut gpu, false, None);
+                    }
+                    if done {
+                        break;
+                    }
                 }
             }
-            if pending_arrival.is_none() {
-                pack_holder = None;
-            }
         }
+        // Compressed vpak is no longer needed once all GPU asset groups are resident.
+        drop(pack);
+        let pending_arrival = None;
+        let pending_groups = VecDeque::new();
+        let pack_holder = None;
 
         let mut view = View::new(
             ViewId(0),
@@ -468,8 +464,8 @@ impl ValleyEngine {
             targets.view[T_HIST_B],
         );
 
-        let mut gpu = gpu;
-        gpu.submit(SubmissionId(1), &setup);
+        submission_id += 1;
+        gpu.submit(SubmissionId(submission_id), &setup);
         wait_committed(&mut gpu, false, None);
         eprintln!(
             "VALLEY: engine ready in {:.0}ms (display={}x{}, render={}x{})",
@@ -506,7 +502,7 @@ impl ValleyEngine {
             prev_vp,
             hist_flip: false,
             frame_index: 0,
-            submission_id: 1,
+            submission_id,
             windowed,
             smooth_ms: 16.6,
             accum_sec: 0.0,
@@ -1051,6 +1047,7 @@ impl ValleyEngine {
             bird_flapping: self.state.nearest_bird_flapping,
             deer_walking: self.state.nearest_deer_walking,
             deer_state: self.state.nearest_deer_state,
+            ready: self.streaming_complete() && self.frame_index >= 2,
         };
         (telem, ldr_bytes)
     }
@@ -1089,6 +1086,7 @@ fn wait_committed(
                         out.push((pass, nanos));
                     }
                 }
+                ReplyBody::PipelineReady(..) => {}
                 other => {
                     diag_log(&format!("VALLEY_GPU_OTHER: {other:?}"));
                 }

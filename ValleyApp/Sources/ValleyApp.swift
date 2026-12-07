@@ -25,27 +25,6 @@ struct ValleyContentView: View {
             }
             .ignoresSafeArea()
 
-            if !controller.ready {
-                ZStack {
-                    LinearGradient(
-                        colors: [Color(red: 0.05, green: 0.12, blue: 0.22), Color(red: 0.07, green: 0.20, blue: 0.24)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(1.1)
-                        Text("Alpine Valley")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                }
-                .transition(.opacity)
-                .animation(.easeOut(duration: 0.35), value: controller.ready)
-            }
-
             VStack {
                 if showHint {
                     Text(controller.flying
@@ -246,7 +225,30 @@ struct ValleyContentView: View {
                 .animation(.easeInOut(duration: 0.35), value: hudDimmed)
                 .padding(.bottom, 16)
             }
+            .opacity(controller.ready ? 1.0 : 0.0)
+
+            if !controller.ready {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(red: 0.05, green: 0.12, blue: 0.22), Color(red: 0.07, green: 0.20, blue: 0.24)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.1)
+                        Text("Alpine Valley")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                }
+                .zIndex(10)
+                .transition(.opacity)
+            }
         }
+        .animation(.easeOut(duration: 0.35), value: controller.ready)
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
                 withAnimation(.easeOut(duration: 0.6)) {

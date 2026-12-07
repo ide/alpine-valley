@@ -59,6 +59,8 @@ typedef struct ValleyFrameTelemetry {
     bool deer_walking;
     /// Nearest deer behavior state: 0 = grazing, 1 = idle/scanning, 2 = walking.
     uint8_t deer_state;
+    /// True once all GPU assets are resident and initial frames have settled (safe to reveal view).
+    bool ready;
 } ValleyFrameTelemetry;
 
 /// Creates the Metal surface & WgpuDevice for a UIKit UIView (`__bridge void *`).
