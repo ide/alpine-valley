@@ -14,6 +14,7 @@ struct ValleyContentView: View {
     @StateObject private var controller = ValleyController()
     @State private var showTimeDrawer = false
     @State private var showAudioDrawer = false
+    @State private var showFpsDetails = false
     @State private var hudDimmed = false
     @State private var showHint = true
     @State private var fadeWorkItem: DispatchWorkItem?
@@ -25,7 +26,22 @@ struct ValleyContentView: View {
             }
             .ignoresSafeArea()
 
-            VStack {
+            VStack(spacing: 8) {
+                // Live FPS & Display Refresh Monitor (always visible once ready; tap to toggle details)
+                HStack(alignment: .top) {
+                    FpsMonitorPill(
+                        controller: controller,
+                        expanded: showFpsDetails
+                    ) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            showFpsDetails.toggle()
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
                 if showHint {
                     Text(controller.flying
                          ? "Drag to look · Lower-left to soar · Double-tap to auto-glide"
@@ -35,7 +51,6 @@ struct ValleyContentView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 18)
                         .transition(.opacity)
                 }
 
@@ -285,6 +300,70 @@ struct ValleyContentView: View {
         case 17.0..<19.8: return "sunset.fill"
         default: return "moon.stars.fill"
         }
+    }
+}
+
+private struct FpsMonitorPill: View {
+    @ObservedObject var controller: ValleyController
+    let expanded: Bool
+    let onTap: () -> Void
+
+    private var targetFps: Int {
+        max(controller.displayMaxFps, 30)
+    }
+
+    private var indicatorColor: Color {
+        guard controller.fps > 0 else { return .white.opacity(0.6) }
+        let ratio = Double(controller.fps) / Double(targetFps)
+        if ratio >= 0.90 { return Color(red: 0.30, green: 0.90, blue: 0.45) }
+        if ratio >= 0.65 { return Color(red: 1.0, green: 0.80, blue: 0.25) }
+        return Color(red: 1.0, green: 0.42, blue: 0.32)
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(indicatorColor)
+                        .frame(width: 7, height: 7)
+                    Text(controller.fps > 0 ? "\(controller.fps)" : "--")
+                        .font(.system(.caption, design: .rounded).monospacedDigit().weight(.bold))
+                        .foregroundStyle(.white)
+                    Text("FPS")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.70))
+                    Text("/ \(targetFps) Hz")
+                        .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.72))
+                    if controller.frameIntervalMs > 0.1 {
+                        Text(String(format: "· %.1f ms", controller.frameIntervalMs))
+                            .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                }
+
+                if expanded {
+                    HStack(spacing: 10) {
+                        Text("Panel \(controller.displayLiveHz) Hz")
+                        Text(String(format: "Submit %.1f ms", controller.renderSubmitMs))
+                        if controller.edrHeadroom > 1.05 {
+                            Text(String(format: "EDR %.1f×", controller.edrHeadroom))
+                        }
+                        if controller.lowPowerMode {
+                            Text("Low Power")
+                                .foregroundStyle(.yellow)
+                        }
+                    }
+                    .font(.system(size: 10, weight: .medium, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: expanded ? 12 : 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 

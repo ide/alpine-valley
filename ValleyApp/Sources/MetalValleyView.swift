@@ -13,7 +13,13 @@ final class ValleyController: ObservableObject {
     @Published var headTrackingEnabled: Bool = true
     @Published var spatialHeadTracking: Bool = false
     @Published var autoGlide: Bool = false
-    @Published var fps: Int = 60
+    @Published var fps: Int = 0
+    @Published var displayMaxFps: Int = 60
+    @Published var displayLiveHz: Int = 60
+    @Published var frameIntervalMs: Float = 0.0
+    @Published var renderSubmitMs: Float = 0.0
+    @Published var edrHeadroom: Float = 1.0
+    @Published var lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var ready: Bool = false
 
     weak var metalView: ValleyMetalUIView?
@@ -93,8 +99,10 @@ final class ValleyMetalUIView: UIView {
     private var handle: OpaquePointer?
     private var isInitializing: Bool = false
     private var displayLink: CADisplayLink?
+    private var appliedTargetFps: Int = 0
     private var lastTimestamp: CFTimeInterval = 0
-    private var hudTick: Int = 0
+    private var presentedTimestamps: [CFTimeInterval] = []
+    private var lastHudPush: CFTimeInterval = 0
     private var didReportReady: Bool = false
     private let renderQueue = DispatchQueue(label: "com.exact3.valley.render", qos: .userInteractive)
     private let renderBusyLock = NSLock()
@@ -145,6 +153,39 @@ final class ValleyMetalUIView: UIView {
         twoFingerPan.minimumNumberOfTouches = 2
         twoFingerPan.maximumNumberOfTouches = 2
         addGestureRecognizer(twoFingerPan)
+
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleDisplayEnvironmentChanged), name: .NSProcessInfoPowerStateDidChange, object: nil)
+        nc.addObserver(self, selector: #selector(handleDisplayEnvironmentChanged), name: UIApplication.didBecomeActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleDisplayEnvironmentChanged), name: UIScreen.modeDidChangeNotification, object: nil)
+    }
+
+    private func currentDisplayMaxFps() -> Int {
+        let hwMax = max(window?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond, 30)
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return min(hwMax, 60)
+        }
+        return hwMax
+    }
+
+    private func updateDisplayLinkFrameRate(force: Bool = false) {
+        let maxFps = currentDisplayMaxFps()
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if let link = displayLink, force || appliedTargetFps != maxFps {
+            appliedTargetFps = maxFps
+            let f = Float(maxFps)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: f, maximum: f, preferred: f)
+        }
+        if controller.displayMaxFps != maxFps || controller.lowPowerMode != lowPower {
+            controller.displayMaxFps = maxFps
+            controller.lowPowerMode = lowPower
+        }
+    }
+
+    @objc private func handleDisplayEnvironmentChanged() {
+        DispatchQueue.main.async { [weak self] in
+            self?.updateDisplayLinkFrameRate(force: true)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
@@ -164,6 +205,7 @@ final class ValleyMetalUIView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
+            updateDisplayLinkFrameRate(force: true)
             startEngineIfReady()
         } else {
             stopEngine()
@@ -174,6 +216,7 @@ final class ValleyMetalUIView: UIView {
         super.layoutSubviews()
         let scale = min(window?.screen.nativeScale ?? UIScreen.main.nativeScale, 2.0)
         layer.contentsScale = scale
+        updateDisplayLinkFrameRate()
         let pw = UInt32(max(64, Int(bounds.width * scale)))
         let ph = UInt32(max(64, Int(bounds.height * scale)))
         if let metalLayer = layer as? CAMetalLayer {
@@ -241,9 +284,10 @@ final class ValleyMetalUIView: UIView {
                 self.controller.audio.start()
 
                 let link = CADisplayLink(target: self, selector: #selector(self.tickFrame(_:)))
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-                link.add(to: .main, forMode: .common)
                 self.displayLink = link
+                self.appliedTargetFps = 0
+                self.updateDisplayLinkFrameRate(force: true)
+                link.add(to: .main, forMode: .common)
                 self.lastTimestamp = 0
             }
         }
@@ -253,11 +297,15 @@ final class ValleyMetalUIView: UIView {
         isInitializing = false
         displayLink?.invalidate()
         displayLink = nil
+        appliedTargetFps = 0
         motionManager.stopDeviceMotionUpdates()
         controller.audio.stop()
         if let h = handle {
             handle = nil
             renderQueue.sync {
+                presentedTimestamps.removeAll()
+                lastHudPush = 0
+                didReportReady = false
                 valley_destroy(h)
             }
         }
@@ -265,6 +313,7 @@ final class ValleyMetalUIView: UIView {
 
     @objc private func tickFrame(_ link: CADisplayLink) {
         guard let h = handle else { return }
+        updateDisplayLinkFrameRate()
         renderBusyLock.lock()
         if isRendering {
             renderBusyLock.unlock()
@@ -275,9 +324,15 @@ final class ValleyMetalUIView: UIView {
         pendingResize = nil
         renderBusyLock.unlock()
 
+        let maxFps = currentDisplayMaxFps()
+        let slotDuration = link.targetTimestamp - link.timestamp
+        let liveDisplayHz: Int = slotDuration > 0.001
+            ? max(1, Int((1.0 / slotDuration).rounded()))
+            : maxFps
+
         let dt: Float
         if lastTimestamp == 0 {
-            dt = 1.0 / 60.0
+            dt = 1.0 / Float(maxFps)
         } else {
             dt = Float(min(max(link.timestamp - lastTimestamp, 0.001), 0.1))
         }
@@ -331,21 +386,45 @@ final class ValleyMetalUIView: UIView {
             self.isRendering = false
             self.renderBusyLock.unlock()
 
-            self.hudTick += 1
+            let now = CACurrentMediaTime()
+            self.presentedTimestamps.append(now)
+            let cutoff = now - 0.5
+            while self.presentedTimestamps.count > 2 && self.presentedTimestamps[1] < cutoff {
+                self.presentedTimestamps.removeFirst()
+            }
+
             let becameReady = telem.ready && !self.didReportReady
             if becameReady {
                 self.didReportReady = true
             }
-            if becameReady || self.hudTick % 12 == 0 {
+            if becameReady || (now - self.lastHudPush) >= 0.25 {
+                self.lastHudPush = now
+                var measuredFps = 0
+                var intervalMs: Float = 0.0
+                if self.presentedTimestamps.count >= 2,
+                   let first = self.presentedTimestamps.first,
+                   let last = self.presentedTimestamps.last {
+                    let span = last - first
+                    if span > 0.01 {
+                        let fpsVal = Double(self.presentedTimestamps.count - 1) / span
+                        measuredFps = max(1, Int(fpsVal.rounded()))
+                        intervalMs = Float(1000.0 / fpsVal)
+                    }
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     if becameReady && !self.controller.ready {
                         self.controller.ready = true
                     }
                     self.controller.hour = telem.hour
-                    if telem.frame_ms > 0.1 {
-                        self.controller.fps = Int((1000.0 / telem.frame_ms).rounded())
+                    if measuredFps > 0 {
+                        self.controller.fps = measuredFps
+                        self.controller.frameIntervalMs = intervalMs
                     }
+                    self.controller.renderSubmitMs = telem.frame_ms
+                    self.controller.displayLiveHz = liveDisplayHz
+                    self.controller.displayMaxFps = maxFps
+                    self.controller.edrHeadroom = edrHeadroom
                 }
             }
         }
@@ -489,7 +568,7 @@ final class ValleyMetalUIView: UIView {
         gyroRefYaw = nil
         gyroRefPitch = nil
         if enabled && motionManager.isDeviceMotionAvailable {
-            motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
+            motionManager.deviceMotionUpdateInterval = 1.0 / Double(min(currentDisplayMaxFps(), 100))
             motionManager.startDeviceMotionUpdates()
         } else {
             motionManager.stopDeviceMotionUpdates()
@@ -504,6 +583,7 @@ final class ValleyMetalUIView: UIView {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         stopEngine()
     }
 }
