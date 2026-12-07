@@ -1,0 +1,1093 @@
+//! Exact3 Alpine Valley iOS runtime (`staticlib` + `rlib`).
+//!
+//! Zero asset baking code is linked on iOS — `valley.vpak` is pre-baked on macOS
+//! and uploaded directly to Metal via `exact-gpu-wgpu`.
+
+pub mod cluster_lod;
+pub mod day_cycle;
+pub mod sky;
+pub mod vpak;
+pub mod water;
+pub mod world;
+
+use crate::day_cycle::DayCycle;
+use crate::sky::NightSkyCloudsPass;
+use crate::water::{DecimaWaterParams, DecimaWaterPass};
+use exact_game_3d::{EnvironmentMap, Material, ModelAssets, Shadows, Shape, Solids};
+use exact_game_asset::Shelf;
+use exact_game_core::{Identity, Settings, Sim, Size, View, ViewId};
+use exact_game_post::Post;
+use exact_game_render_core::{PassTarget, Renderer, ScheduledPass};
+use exact_game_upscale::{
+    invert_mat4, BilinearPass, CameraMotionPass, ComputePassHandles, FilmicToneMapPass,
+    Fsr3FrameBindings, Fsr3Params, Fsr3Pass, Fsr3PipelineHandles, HistoryTracker, JitterFrame,
+    QualityPreset, UpscaleConfig,
+};
+use exact_gpu_device::{
+    Capabilities, Command, Device, Format, Frame, Handle, PresentTarget, ReplyBody, SampleCount,
+    Size as GpuSize, SubmissionId, SurfaceId, Texture, TextureDesc, TextureUsage, TextureView,
+};
+use exact_gpu_wgpu::{WgpuDevice, Windows};
+use std::ffi::{c_char, c_void, CStr};
+use std::path::Path;
+use std::ptr::NonNull;
+use std::time::Instant;
+use vpak::ValleyPack;
+use world::{compute_audio_telemetry, populate_living_valley, LivingValley, ValleyState, WATER_Y};
+
+const T_MV: usize = 0;
+const T_HIST_A: usize = 1;
+const T_HIST_B: usize = 2;
+const T_DILATED_MV: usize = 3;
+const T_DILATED_DEPTH_A: usize = 4;
+const T_DILATED_DEPTH_B: usize = 5;
+const T_UPSCALED_HDR: usize = 6;
+const T_FINAL_LDR: usize = 7;
+const T_WATER_COL: usize = 8;
+const T_REACT: usize = 9;
+const T_SKY_COL: usize = 10;
+const T_DUMMY: usize = 11;
+const TARGET_COUNT: usize = 12;
+
+struct DynamicTargets {
+    render_size: [u32; 2],
+    display_size: [u32; 2],
+    tex: [Handle<Texture>; TARGET_COUNT],
+    view: [Handle<TextureView>; TARGET_COUNT],
+    generation: u32,
+}
+
+impl DynamicTargets {
+    fn create(
+        render_size: [u32; 2],
+        display_size: [u32; 2],
+        generation: u32,
+        commands: &mut Vec<Command>,
+    ) -> Self {
+        let mut tex = [Handle::new(0, 0); TARGET_COUNT];
+        let mut view = [Handle::new(0, 0); TARGET_COUNT];
+        let r = GpuSize {
+            width: render_size[0],
+            height: render_size[1],
+        };
+        let d = GpuSize {
+            width: display_size[0],
+            height: display_size[1],
+        };
+        let rw = TextureUsage::TEXTURE_BINDING | TextureUsage::STORAGE_BINDING;
+        let rw_copy = rw | TextureUsage::COPY_SRC;
+        let specs: [(usize, GpuSize, Format, TextureUsage); TARGET_COUNT] = [
+            (T_MV, r, Format::Rgba16Float, rw),
+            (T_HIST_A, d, Format::Rgba16Float, rw_copy),
+            (T_HIST_B, d, Format::Rgba16Float, rw_copy),
+            (T_DILATED_MV, r, Format::Rgba16Float, rw),
+            (T_DILATED_DEPTH_A, r, Format::R32Float, rw),
+            (T_DILATED_DEPTH_B, r, Format::R32Float, rw),
+            (T_UPSCALED_HDR, d, Format::Rgba16Float, rw_copy),
+            (
+                T_FINAL_LDR,
+                d,
+                Format::Rgba8Unorm,
+                rw_copy | TextureUsage::RENDER_ATTACHMENT,
+            ),
+            (T_WATER_COL, r, Format::Rgba16Float, rw_copy),
+            (T_REACT, r, Format::Rgba8Unorm, rw),
+            (T_SKY_COL, r, Format::Rgba16Float, rw),
+            (
+                T_DUMMY,
+                GpuSize { width: 4, height: 4 },
+                Format::Rgba8Unorm,
+                TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ),
+        ];
+        let base = 0x9000 + (generation.saturating_sub(1)) * 16;
+        for (slot, size, format, usage) in specs {
+            let th = Handle::new(base + slot as u32, 1);
+            let vh = Handle::new(base + slot as u32, 1);
+            commands.push(Command::CreateTexture(
+                th,
+                TextureDesc {
+                    size,
+                    format,
+                    usage,
+                    samples: SampleCount::One,
+                    layers: 0,
+                },
+            ));
+            commands.push(Command::CreateTextureView(vh, th));
+            tex[slot] = th;
+            view[slot] = vh;
+        }
+        Self {
+            render_size,
+            display_size,
+            tex,
+            view,
+            generation,
+        }
+    }
+
+    fn destroy(&self, commands: &mut Vec<Command>) {
+        for slot in 0..TARGET_COUNT {
+            commands.push(Command::Destroy(
+                exact_gpu_device::Kind::TextureView,
+                Handle::new(self.view[slot].index, self.view[slot].generation),
+            ));
+            commands.push(Command::Destroy(
+                exact_gpu_device::Kind::Texture,
+                Handle::new(self.tex[slot].index, self.tex[slot].generation),
+            ));
+        }
+    }
+}
+
+fn compute_handles(base: u32) -> ComputePassHandles {
+    ComputePassHandles {
+        shader: Handle::new(base, 1),
+        bgl: Handle::new(base, 1),
+        pl: Handle::new(base, 1),
+        pipeline: Handle::new(base, 1),
+        params_buffer: Handle::new(base, 1),
+    }
+}
+
+fn fsr3_handles(base: u32) -> Fsr3PipelineHandles {
+    Fsr3PipelineHandles {
+        prepare_shader: Handle::new(base, 1),
+        prepare_bgl: Handle::new(base, 1),
+        prepare_pl: Handle::new(base, 1),
+        prepare_pipeline: Handle::new(base, 1),
+        accumulate_shader: Handle::new(base + 1, 1),
+        accumulate_bgl: Handle::new(base + 1, 1),
+        accumulate_pl: Handle::new(base + 1, 1),
+        accumulate_pipeline: Handle::new(base + 1, 1),
+        rcas_shader: Handle::new(base + 2, 1),
+        rcas_bgl: Handle::new(base + 2, 1),
+        rcas_pl: Handle::new(base + 2, 1),
+        rcas_pipeline: Handle::new(base + 2, 1),
+        params_buffer: Handle::new(base, 1),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ValleyFrameTelemetry {
+    pub hour: f32,
+    pub river_dist_m: f32,
+    pub river_pan: f32,
+    pub wind_gust: f32,
+    pub altitude_m: f32,
+    pub day_factor: f32,
+    pub night_factor: f32,
+    pub frame_ms: f32,
+    pub cam_pos: [f32; 3],
+    pub cam_forward: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub move_speed: f32,
+    pub river_pos: [f32; 3],
+    pub bird_pos: [f32; 3],
+    pub bird_vel: [f32; 3],
+    pub deer_pos: [f32; 3],
+    pub wind_dir: [f32; 2],
+    pub flying: bool,
+    pub bird_is_songbird: bool,
+    pub deer_walking: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpscaleMode {
+    Fsr3,
+    Bilinear,
+    Native,
+}
+
+pub struct ValleyEngine {
+    gpu: WgpuDevice,
+    sim: Sim,
+    view: View,
+    renderer: Renderer,
+    arrival: Option<exact_game_3d::ModelArrival<exact_game_3d::Animated>>,
+    sky_pass: NightSkyCloudsPass,
+    water_pass: DecimaWaterPass,
+    cam_mv: CameraMotionPass,
+    bilinear: BilinearPass,
+    fsr3: Fsr3Pass,
+    tonemap: FilmicToneMapPass,
+    upscale_mode: UpscaleMode,
+    targets: DynamicTargets,
+    history: HistoryTracker,
+    prev_vp: [f32; 16],
+    hist_flip: bool,
+    frame_index: u32,
+    submission_id: u64,
+    windowed: bool,
+    smooth_ms: f32,
+    accum_sec: f32,
+    pending_reset: bool,
+    pub state: ValleyState,
+}
+
+impl ValleyEngine {
+    pub fn new(
+        vpak_path: &Path,
+        ibl_path: &Path,
+        display_size: [u32; 2],
+        gpu: WgpuDevice,
+        windowed: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_mode(vpak_path, ibl_path, display_size, gpu, windowed, UpscaleMode::Fsr3)
+    }
+
+    pub fn new_with_mode(
+        vpak_path: &Path,
+        ibl_path: &Path,
+        display_size: [u32; 2],
+        gpu: WgpuDevice,
+        windowed: bool,
+        upscale_mode: UpscaleMode,
+    ) -> Result<Self, String> {
+        let t_load = Instant::now();
+        let pack = ValleyPack::load(vpak_path)?;
+        eprintln!("VALLEY: loaded vpak in {:.0}ms", t_load.elapsed().as_secs_f64() * 1000.0);
+        let ibl_bytes = std::fs::read(ibl_path).map_err(|e| format!("read ibl: {e}"))?;
+        let env_map = EnvironmentMap::from_bytes(&ibl_bytes).map_err(|e| format!("ibl: {e:?}"))?;
+
+        let assets = ModelAssets::new(Shelf::default(), &pack.catalogue)
+            .map_err(|e| format!("ModelAssets::new: {e:?}"))?;
+        let mut solids = Solids::new();
+        solids.cull();
+        solids.effects();
+        solids.translucency();
+        solids.ibl(env_map);
+        solids.mip_lod_bias(-0.55);
+        solids.shape(Shape::sphere(1.0, 8));
+        solids.material(Material::new([1.0, 0.72, 0.16]).emissive([135_000.0, 52_000.0, 4_200.0]));
+        solids.shadows(Shadows::new().cascades(2).size(1024).distance(38.0));
+
+        // Opt-in GPU skeletal animation (6 deer + 10 birds)
+        let (solids, anim_state) = solids
+            .animated_models(assets, 64, 512)
+            .map_err(|e| format!("animated_models: {e}"))?;
+
+        let mut renderer = Renderer::new(Capabilities::TEXTURE_COMPRESSION_ASTC, 1, 1);
+        renderer.layer_bound(u32::MAX);
+        renderer.add(solids);
+        renderer.add(Post::builtins().lit());
+
+        // Move record Vecs directly into arrival without cloning ~180 MB of memory!
+        let mut records = pack.records;
+        let mut arrival = anim_state
+            .assets()
+            .group("start", 32 * 1024 * 1024)
+            .map_err(|e| format!("assets.group: {e:?}"))?;
+        loop {
+            let waiting: Vec<u64> = arrival.wanted().collect();
+            if waiting.is_empty() {
+                break;
+            }
+            for digest in waiting {
+                let bytes = records
+                    .remove(&digest)
+                    .ok_or_else(|| format!("missing record digest {digest}"))?;
+                arrival
+                    .record(digest, bytes)
+                    .map_err(|e| format!("arrival.record: {e:?}"))?;
+            }
+        }
+        drop(records);
+        let done_immediately = arrival
+            .step(&mut renderer)
+            .map_err(|e| format!("arrival.step: {e:?}"))?;
+        let pending_arrival = if done_immediately { None } else { Some(arrival) };
+
+        let mut initial_state = ValleyState::default();
+        initial_state.display_size = display_size;
+        let mut sim = Sim::new::<LivingValley>(initial_state, 1, Identity::default())
+            .map_err(|e| format!("Sim::new: {e:?}"))?;
+        populate_living_valley(&mut sim, &pack.clusters, &pack.clips);
+
+        let mut view = View::new(
+            ViewId(0),
+            Size {
+                width: display_size[0] as f32,
+                height: display_size[1] as f32,
+            },
+            1.0,
+        )
+        .lit();
+
+        let preset = match upscale_mode {
+            UpscaleMode::Native => QualityPreset::Native,
+            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
+        };
+        let cfg = UpscaleConfig::new(display_size, preset);
+        let rsize = cfg
+            .resolve()
+            .map_err(|e| format!("resolve: {e:?}"))?
+            .render_size;
+
+        let mut setup = Frame {
+            commands: Vec::new(),
+            bytes: Vec::new(),
+        };
+        let sky_h = compute_handles(8980);
+        NightSkyCloudsPass::emit_setup(sky_h, &mut setup.commands, &mut setup.bytes);
+        let water_h = compute_handles(8990);
+        DecimaWaterPass::emit_setup(water_h, &mut setup.commands, &mut setup.bytes);
+        let mv_h = compute_handles(9000);
+        CameraMotionPass::emit_setup(mv_h, &mut setup.commands, &mut setup.bytes);
+        let bi_h = compute_handles(9100);
+        BilinearPass::emit_setup(bi_h, &mut setup.commands, &mut setup.bytes);
+        let tm_h = compute_handles(9200);
+        FilmicToneMapPass::emit_setup(tm_h, &mut setup.commands, &mut setup.bytes);
+        let fsr_h = fsr3_handles(9400);
+        Fsr3Pass::emit_setup(fsr_h, &mut setup.commands, &mut setup.bytes);
+
+        let targets = DynamicTargets::create(rsize, display_size, 1, &mut setup.commands);
+        let fsr3 = Fsr3Pass::new(
+            fsr_h,
+            Handle::new(0x8210, 1),
+            Handle::new(0x8211, 1),
+            Handle::new(0x8212, 1),
+            targets.view[T_DILATED_DEPTH_A],
+            targets.view[T_DILATED_MV],
+            targets.view[T_DILATED_DEPTH_B],
+            targets.view[T_HIST_B],
+        );
+
+        let mut gpu = gpu;
+        gpu.submit(SubmissionId(1), &setup);
+        wait_committed(&mut gpu, false);
+        eprintln!(
+            "VALLEY: engine ready in {:.0}ms (display={}x{}, render={}x{})",
+            t_load.elapsed().as_secs_f64() * 1000.0,
+            display_size[0],
+            display_size[1],
+            rsize[0],
+            rsize[1]
+        );
+
+        renderer.advance(&mut sim, &mut [&mut view], 1, &Settings::default());
+        let prev_vp = renderer.view_matrix(&sim, &view, 1.0);
+
+        Ok(Self {
+            gpu,
+            sim,
+            view,
+            renderer,
+            arrival: pending_arrival,
+            sky_pass: NightSkyCloudsPass::new(sky_h),
+            water_pass: DecimaWaterPass::new(water_h),
+            cam_mv: CameraMotionPass::new(mv_h),
+            bilinear: BilinearPass::new(bi_h),
+            fsr3,
+            tonemap: FilmicToneMapPass::new(tm_h),
+            upscale_mode,
+            targets,
+            history: HistoryTracker::default(),
+            prev_vp,
+            hist_flip: false,
+            frame_index: 0,
+            submission_id: 1,
+            windowed,
+            smooth_ms: 16.6,
+            accum_sec: 0.0,
+            pending_reset: true,
+            state: initial_state,
+        })
+    }
+
+    pub fn teleport_eye(&mut self, eye: [f32; 3], yaw: f32, pitch: f32, flying: bool) {
+        self.state.eye = eye;
+        self.state.vel = [0.0; 3];
+        self.state.yaw = yaw;
+        self.state.pitch = pitch;
+        self.state.flying = flying;
+        self.pending_reset = true;
+        self.sim.edit(|world| {
+            let mut s = world.resource_mut::<ValleyState>();
+            s.eye = eye;
+            s.vel = [0.0; 3];
+            s.yaw = yaw;
+            s.pitch = pitch;
+            s.flying = flying;
+        });
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.clamp(64, 4096);
+        let h = height.clamp(64, 4096);
+        if [w, h] == self.targets.display_size {
+            return;
+        }
+        let cfg = UpscaleConfig::new([w, h], QualityPreset::Quality);
+        let rsize = cfg.resolve().unwrap().render_size;
+        let mut frame = Frame {
+            commands: Vec::new(),
+            bytes: Vec::new(),
+        };
+        self.targets.destroy(&mut frame.commands);
+        let next_gen = self.targets.generation + 1;
+        self.targets = DynamicTargets::create(rsize, [w, h], next_gen, &mut frame.commands);
+        self.submission_id += 1;
+        self.gpu.submit(SubmissionId(self.submission_id), &frame);
+        let _ = wait_committed(&mut self.gpu, false);
+        if self.windowed {
+            let _ = self.gpu.resize(
+                SurfaceId(0),
+                GpuSize {
+                    width: w,
+                    height: h,
+                },
+            );
+        }
+        // Keep Fsr3Pass bound to the freshly created DynamicTargets after resize
+        self.fsr3 = Fsr3Pass::new(
+            fsr3_handles(9400),
+            Handle::new(0x8210, 1),
+            Handle::new(0x8211, 1),
+            Handle::new(0x8212, 1),
+            self.targets.view[T_DILATED_DEPTH_A],
+            self.targets.view[T_DILATED_MV],
+            self.targets.view[T_DILATED_DEPTH_B],
+            self.targets.view[T_HIST_B],
+        );
+        self.view.resize(
+            Size {
+                width: w as f32,
+                height: h as f32,
+            },
+            1.0,
+        );
+        self.state.display_size = [w, h];
+        self.pending_reset = true;
+    }
+
+    pub fn render_step(
+        &mut self,
+        dt_sec: f32,
+        readback_ldr: bool,
+    ) -> (ValleyFrameTelemetry, Option<Vec<u8>>) {
+        let t0 = Instant::now();
+        // Stream next 24 MB chunk of baked GPU assets until all models & textures are resident
+        if let Some(arr) = &mut self.arrival {
+            if arr.step(&mut self.renderer).unwrap_or(true) {
+                self.arrival = None;
+                eprintln!("VALLEY: all GPU assets resident at frame {}", self.frame_index);
+            }
+        }
+        let clamped_dt = dt_sec.clamp(0.0, 0.1);
+        self.accum_sec += clamped_dt;
+
+        let incoming = self.state;
+        self.sim.edit(|world| {
+            let mut s = world.resource_mut::<ValleyState>();
+            s.yaw = incoming.yaw;
+            s.pitch = incoming.pitch;
+            s.gyro_yaw = incoming.gyro_yaw;
+            s.gyro_pitch = incoming.gyro_pitch;
+            s.move_fwd = incoming.move_fwd;
+            s.move_right = incoming.move_right;
+            s.move_up = incoming.move_up;
+            s.flying = incoming.flying;
+            s.hour = incoming.hour;
+            s.time_paused = incoming.time_paused;
+            s.display_size = incoming.display_size;
+        });
+
+        let mut steps = 0u32;
+        while self.accum_sec >= 1.0 / 60.0 && steps < 4 {
+            self.renderer
+                .advance(&mut self.sim, &mut [&mut self.view], 1, &Settings::default());
+            self.accum_sec -= 1.0 / 60.0;
+            steps += 1;
+        }
+        if steps == 0 {
+            self.renderer
+                .advance(&mut self.sim, &mut [&mut self.view], 0, &Settings::default());
+        }
+
+        self.sim.edit(|world| {
+            self.state = *world.resource::<ValleyState>();
+        });
+
+        let rsize = self.targets.render_size;
+        let dsize = self.targets.display_size;
+        let light = DayCycle::evaluate(self.state.hour);
+        let pre_exposure = exact_game_core::math::powf(2.0, light.exposure_stops);
+        let preset = match self.upscale_mode {
+            UpscaleMode::Native => QualityPreset::Native,
+            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
+        };
+        let mut cfg = UpscaleConfig::new(dsize, preset);
+        cfg.pre_exposure = pre_exposure;
+        let scale = cfg.resolve().expect("valid UpscaleConfig");
+
+        let curr_vp = self.renderer.view_matrix(&self.sim, &self.view, 1.0);
+        let curr_inv_vp = invert_mat4(&curr_vp).expect("invertible view_proj");
+        let (_hist_idx, decision) = self
+            .history
+            .next_frame(rsize, dsize, false, self.pending_reset);
+        self.pending_reset = false;
+        let reset = decision.should_reset();
+        let jitter = match self.upscale_mode {
+            UpscaleMode::Fsr3 => JitterFrame::for_frame(self.frame_index, &scale),
+            UpscaleMode::Bilinear | UpscaleMode::Native => JitterFrame {
+                jitter_px: [0.0, 0.0],
+                jitter_ndc: [0.0, 0.0],
+                frame_index: 0,
+                phase_count: 1,
+            },
+        };
+        let scene_vp = jitter.apply_to_vp(&curr_vp);
+
+        let passes = [
+            ScheduledPass::depth_only()
+                .named("upscale.depth")
+                .target(PassTarget::Depth("upscale.depth", rsize))
+                .camera(scene_vp),
+            ScheduledPass::color()
+                .named("upscale.color")
+                .target(PassTarget::Linear("upscale.color", rsize))
+                .camera(scene_vp),
+        ];
+
+        if self.frame_index < 2 {
+            eprintln!("VALLEY: begin frame {} ({}x{})", self.frame_index, dsize[0], dsize[1]);
+        }
+        let mut frame = self.renderer.frame_lit_scheduled(
+            &self.sim,
+            &self.view,
+            1.0,
+            PresentTarget::SharedTexture(self.targets.tex[T_DUMMY]),
+            &passes,
+        );
+        if matches!(frame.commands.last(), Some(Command::Present { .. })) {
+            frame.commands.pop();
+        }
+        let color_view = self
+            .renderer
+            .pass_target_view(ViewId(0), "upscale.color")
+            .expect("upscale.color view");
+        let depth_view = self
+            .renderer
+            .pass_target_view(ViewId(0), "upscale.depth")
+            .expect("upscale.depth view");
+
+        let bg_base = 0xA000 + (self.frame_index % 4096) * 10;
+
+        // 1. 24-hour painterly volumetric sky + 3-plane aerial perspective
+        let sky_params = DayCycle::to_sky_params(
+            &light,
+            curr_inv_vp,
+            self.state.eye,
+            self.state.time_sec,
+            self.state.wind_offset,
+            rsize,
+            jitter.jitter_ndc,
+        );
+        self.sky_pass
+            .emit_dispatch_atmosphere(
+                &sky_params,
+                Handle::new(bg_base + 6, 1),
+                color_view,
+                depth_view,
+                self.targets.view[T_SKY_COL],
+                898,
+                &mut frame.commands,
+                &mut frame.bytes,
+            )
+            .unwrap();
+
+        // 2. Depth-aware optical alpine river + glistening wet stones + reactive mask
+        let toward_light = if light.sun_vis > 0.25 {
+            light.sun_dir
+        } else {
+            light.moon_dir
+        };
+        let night_amt = (1.0 - light.sun_vis).clamp(0.0, 1.0);
+        let water_params = DecimaWaterParams {
+            curr_inv_vp,
+            curr_vp,
+            eye_pos: self.state.eye,
+            water_level: WATER_Y,
+            sun_dir_toward_sun: toward_light,
+            time_sec: self.state.time_sec,
+            sun_color: [
+                light.key_color[0] * light.key_lux * 0.78,
+                light.key_color[1] * light.key_lux * 0.78,
+                light.key_color[2] * light.key_lux * 0.78,
+            ],
+            dusk: night_amt * 0.85,
+            sky_zenith: [
+                light.sky_zenith[0] * 0.9,
+                light.sky_zenith[1] * 0.9,
+                light.sky_zenith[2] * 0.9,
+            ],
+            pre_exposure,
+            sky_horizon: [
+                light.sky_horizon[0] * 0.55,
+                light.sky_horizon[1] * 0.55,
+                light.sky_horizon[2] * 0.55,
+            ],
+            fog_density: 0.0018,
+            render_size: rsize,
+            jitter_ndc: jitter.jitter_ndc,
+        };
+        self.water_pass
+            .emit_dispatch(
+                &water_params,
+                Handle::new(bg_base + 5, 1),
+                self.targets.view[T_SKY_COL],
+                depth_view,
+                self.targets.view[T_WATER_COL],
+                self.targets.view[T_REACT],
+                899,
+                &mut frame.commands,
+                &mut frame.bytes,
+            )
+            .unwrap();
+
+        // 3. Upscaling pass (FSR 3.1 + RCAS, Bilinear baseline, or direct Native 1:1)
+        let tonemap_src = match self.upscale_mode {
+            UpscaleMode::Native => self.targets.view[T_WATER_COL],
+            UpscaleMode::Bilinear => {
+                self.bilinear
+                    .emit_dispatch(
+                        rsize,
+                        dsize,
+                        Handle::new(bg_base + 1, 1),
+                        self.targets.view[T_WATER_COL],
+                        self.targets.view[T_UPSCALED_HDR],
+                        901,
+                        &mut frame.commands,
+                        &mut frame.bytes,
+                    )
+                    .unwrap();
+                self.targets.view[T_UPSCALED_HDR]
+            }
+            UpscaleMode::Fsr3 => {
+                self.cam_mv
+                    .emit_dispatch(
+                        rsize,
+                        jitter.jitter_ndc,
+                        &curr_inv_vp,
+                        &self.prev_vp,
+                        reset,
+                        Handle::new(bg_base, 1),
+                        depth_view,
+                        self.targets.view[T_MV],
+                        900,
+                        &mut frame.commands,
+                        &mut frame.bytes,
+                    )
+                    .unwrap();
+
+                let (hist_in, hist_out, prev_depth, curr_dilated_depth) = if self.hist_flip {
+                    (
+                        self.targets.view[T_HIST_B],
+                        self.targets.view[T_HIST_A],
+                        self.targets.view[T_DILATED_DEPTH_B],
+                        self.targets.view[T_DILATED_DEPTH_A],
+                    )
+                } else {
+                    (
+                        self.targets.view[T_HIST_A],
+                        self.targets.view[T_HIST_B],
+                        self.targets.view[T_DILATED_DEPTH_A],
+                        self.targets.view[T_DILATED_DEPTH_B],
+                    )
+                };
+                let fsr_params = Fsr3Params::new(
+                    rsize,
+                    dsize,
+                    jitter.jitter_px,
+                    pre_exposure,
+                    0.22,
+                    reset,
+                );
+                self.fsr3
+                    .emit_dispatch(
+                        &fsr_params,
+                        &Fsr3FrameBindings {
+                            prepare_bg: Handle::new(bg_base + 1, 1),
+                            accumulate_bg: Handle::new(bg_base + 2, 1),
+                            rcas_bg: Handle::new(bg_base + 3, 1),
+                            color: self.targets.view[T_WATER_COL],
+                            depth: depth_view,
+                            motion: self.targets.view[T_MV],
+                            reactive: self.targets.view[T_REACT],
+                            prev_depth,
+                            dilated_mv: self.targets.view[T_DILATED_MV],
+                            dilated_depth: curr_dilated_depth,
+                            history_in: hist_in,
+                            history_out: hist_out,
+                            sharpened_out: self.targets.view[T_UPSCALED_HDR],
+                        },
+                        901,
+                        &mut frame.commands,
+                        &mut frame.bytes,
+                    )
+                    .unwrap();
+                self.targets.view[T_UPSCALED_HDR]
+            }
+        };
+
+        // 4. Painterly Filmic tone mapping + selective vibrance
+        self.tonemap
+            .emit_dispatch(
+                dsize,
+                light.exposure_stops,
+                Handle::new(bg_base + 4, 1),
+                tonemap_src,
+                self.targets.view[T_FINAL_LDR],
+                910,
+                &mut frame.commands,
+                &mut frame.bytes,
+            )
+            .unwrap();
+
+        if self.windowed {
+            frame.commands.push(Command::Present {
+                target: PresentTarget::Surface {
+                    surface: SurfaceId(0),
+                    texture: self.targets.tex[T_FINAL_LDR],
+                },
+            });
+        }
+        if readback_ldr {
+            frame.commands.push(Command::ReadTexture {
+                texture: self.targets.tex[T_FINAL_LDR],
+                into: 1,
+            });
+        }
+
+        self.submission_id += 1;
+        if self.frame_index < 2 {
+            eprintln!("VALLEY: submitting frame {} ({} cmds, {} bytes)", self.frame_index, frame.commands.len(), frame.bytes.len());
+        }
+        self.gpu.submit(SubmissionId(self.submission_id), &frame);
+        if self.frame_index < 2 {
+            eprintln!("VALLEY: submitted frame {} in {:.1}ms", self.frame_index, t0.elapsed().as_secs_f32() * 1000.0);
+        }
+
+        let ldr_bytes = if readback_ldr {
+            wait_committed(&mut self.gpu, true)
+        } else {
+            for reply in self.gpu.poll() {
+                match reply.body {
+                    ReplyBody::Refused(r) => diag_log(&format!("VALLEY_GPU_REFUSED: {r:?}")),
+                    ReplyBody::Fault {
+                        command_index,
+                        reason,
+                    } => diag_log(&format!("VALLEY_GPU_FAULT cmd={command_index:?}: {reason}")),
+                    _ => {}
+                }
+            }
+            None
+        };
+
+        self.prev_vp = curr_vp;
+        self.hist_flip = !self.hist_flip;
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let dt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if self.frame_index < 3 {
+            eprintln!(
+                "VALLEY: frame {} rendered in {:.1}ms (size {}x{}, render {}x{})",
+                self.frame_index, dt_ms, dsize[0], dsize[1], rsize[0], rsize[1]
+            );
+        }
+        self.smooth_ms = self.smooth_ms * 0.90 + dt_ms * 0.10;
+
+        let spatial = compute_audio_telemetry(&self.state);
+        let telem = ValleyFrameTelemetry {
+            hour: self.state.hour,
+            river_dist_m: spatial.river_dist,
+            river_pan: spatial.river_pan,
+            wind_gust: self.state.wind_gust,
+            altitude_m: spatial.altitude,
+            day_factor: spatial.day_factor,
+            night_factor: spatial.night_factor,
+            frame_ms: self.smooth_ms,
+            cam_pos: spatial.cam_pos,
+            cam_forward: spatial.cam_forward,
+            cam_up: spatial.cam_up,
+            move_speed: spatial.move_speed,
+            river_pos: spatial.river_pos,
+            bird_pos: self.state.nearest_bird_pos,
+            bird_vel: self.state.nearest_bird_vel,
+            deer_pos: self.state.nearest_deer_pos,
+            wind_dir: self.state.wind_dir,
+            flying: self.state.flying,
+            bird_is_songbird: self.state.nearest_bird_songbird,
+            deer_walking: self.state.nearest_deer_walking,
+        };
+        (telem, ldr_bytes)
+    }
+}
+
+fn diag_log(msg: &str) {
+    eprintln!("{msg}");
+}
+
+fn wait_committed(gpu: &mut WgpuDevice, expect_readback: bool) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    let mut committed = false;
+    let mut readback = None;
+    loop {
+        for reply in gpu.poll() {
+            match reply.body {
+                ReplyBody::Committed => committed = true,
+                ReplyBody::Readback { id: 1, bytes, .. } => readback = Some(bytes),
+                ReplyBody::Refused(refusal) => {
+                    diag_log(&format!("VALLEY_GPU_REFUSED: {refusal:?}"));
+                    committed = true;
+                }
+                ReplyBody::Fault {
+                    command_index,
+                    reason,
+                } => {
+                    diag_log(&format!("VALLEY_GPU_FAULT cmd={command_index:?}: {reason}"));
+                    committed = true;
+                }
+                other => {
+                    diag_log(&format!("VALLEY_GPU_OTHER: {other:?}"));
+                }
+            }
+        }
+        if committed && (!expect_readback || readback.is_some()) {
+            return readback;
+        }
+        if Instant::now() >= deadline {
+            diag_log("VALLEY_GPU_TIMEOUT waiting for commit");
+            return readback;
+        }
+        std::thread::yield_now();
+    }
+}
+
+// --- Safe UIKit raw-window-handle wrapper for iOS CAMetalLayer / UIView ---
+struct UiKitTarget(NonNull<c_void>);
+
+unsafe impl Send for UiKitTarget {}
+unsafe impl Sync for UiKitTarget {}
+
+impl raw_window_handle::HasWindowHandle for UiKitTarget {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let handle = raw_window_handle::UiKitWindowHandle::new(self.0);
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for UiKitTarget {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        let handle = raw_window_handle::UiKitDisplayHandle::new();
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(handle.into()) })
+    }
+}
+
+pub struct ValleyGpu {
+    gpu: WgpuDevice,
+}
+
+pub struct ValleyHandle {
+    engine: ValleyEngine,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_create_gpu_uikit(
+    ui_view: *mut c_void,
+    width: u32,
+    height: u32,
+) -> *mut ValleyGpu {
+    let Some(view_nn) = NonNull::new(ui_view) else {
+        return std::ptr::null_mut();
+    };
+    let w = width.clamp(64, 4096);
+    let h = height.clamp(64, 4096);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let windows = Windows::new();
+        let surface = match windows.surface(UiKitTarget(view_nn)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("valley_create_gpu_uikit: surface error: {e}");
+                return std::ptr::null_mut();
+            }
+        };
+        match pollster::block_on(WgpuDevice::for_window(
+            surface,
+            SurfaceId(0),
+            GpuSize {
+                width: w,
+                height: h,
+            },
+            Capabilities::TEXTURE_COMPRESSION_ASTC,
+        )) {
+            Ok(gpu) => Box::into_raw(Box::new(ValleyGpu { gpu })),
+            Err((e, _)) => {
+                eprintln!("valley_create_gpu_uikit: WgpuDevice::for_window error: {e}");
+                std::ptr::null_mut()
+            }
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        eprintln!("valley_create_gpu_uikit: caught panic during GPU initialization");
+        std::ptr::null_mut()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_destroy_gpu(gpu: *mut ValleyGpu) {
+    if !gpu.is_null() {
+        let mut g = unsafe { Box::from_raw(gpu) };
+        let _ = g.gpu.take_window(SurfaceId(0));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_create_from_gpu(
+    gpu: *mut ValleyGpu,
+    vpak_path: *const c_char,
+    ibl_path: *const c_char,
+    width: u32,
+    height: u32,
+) -> *mut ValleyHandle {
+    if gpu.is_null() || vpak_path.is_null() || ibl_path.is_null() {
+        if !gpu.is_null() {
+            unsafe { valley_destroy_gpu(gpu) };
+        }
+        return std::ptr::null_mut();
+    }
+    let gpu_box = unsafe { Box::from_raw(gpu) };
+    let vpak = match unsafe { CStr::from_ptr(vpak_path) }.to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let ibl = match unsafe { CStr::from_ptr(ibl_path) }.to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let w = width.clamp(64, 4096);
+    let h = height.clamp(64, 4096);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        match ValleyEngine::new(Path::new(&vpak), Path::new(&ibl), [w, h], gpu_box.gpu, true) {
+            Ok(engine) => Box::into_raw(Box::new(ValleyHandle { engine })),
+            Err(e) => {
+                eprintln!("valley_create_from_gpu: ValleyEngine::new error: {e}");
+                std::ptr::null_mut()
+            }
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        eprintln!("valley_create_from_gpu: caught panic during ValleyEngine::new");
+        std::ptr::null_mut()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_create_uikit(
+    ui_view: *mut c_void,
+    vpak_path: *const c_char,
+    ibl_path: *const c_char,
+    width: u32,
+    height: u32,
+) -> *mut ValleyHandle {
+    let gpu = unsafe { valley_create_gpu_uikit(ui_view, width, height) };
+    if gpu.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { valley_create_from_gpu(gpu, vpak_path, ibl_path, width, height) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_resize(handle: *mut ValleyHandle, width: u32, height: u32) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.resize(width, height);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_frame(
+    handle: *mut ValleyHandle,
+    dt_sec: f32,
+    out_telemetry: *mut ValleyFrameTelemetry,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        let (telem, _) = h.engine.render_step(dt_sec, false);
+        if let Some(out) = unsafe { out_telemetry.as_mut() } {
+            *out = telem;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_look_delta(handle: *mut ValleyHandle, dyaw: f32, dpitch: f32) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.state.yaw -= dyaw;
+        h.engine.state.pitch = (h.engine.state.pitch - dpitch).clamp(-1.32, 1.32);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_set_move(
+    handle: *mut ValleyHandle,
+    forward: f32,
+    right: f32,
+    up: f32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.state.move_fwd = forward.clamp(-1.0, 1.0);
+        h.engine.state.move_right = right.clamp(-1.0, 1.0);
+        h.engine.state.move_up = up.clamp(-1.0, 1.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_set_fly(handle: *mut ValleyHandle, flying: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        let was = h.engine.state.flying;
+        h.engine.state.flying = flying;
+        if flying && !was {
+            h.engine.state.vel[1] = 5.5;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_set_hour(handle: *mut ValleyHandle, hour: f32) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.state.hour = hour.rem_euclid(24.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_set_time_paused(handle: *mut ValleyHandle, paused: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.state.time_paused = paused;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_set_gyro(
+    handle: *mut ValleyHandle,
+    yaw_offset: f32,
+    pitch_offset: f32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.state.gyro_yaw = yaw_offset.clamp(-0.65, 0.65);
+        h.engine.state.gyro_pitch = pitch_offset.clamp(-0.45, 0.45);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valley_destroy(handle: *mut ValleyHandle) {
+    if !handle.is_null() {
+        let mut h = unsafe { Box::from_raw(handle) };
+        let _ = h.engine.gpu.take_window(SurfaceId(0));
+    }
+}

@@ -1,0 +1,51 @@
+name: ValleyApp
+options:
+  bundleIdPrefix: com.exact3
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  ValleyApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources/AppIcon.icon
+        buildPhase: resources
+      - path: Resources/valley.vpak
+        buildPhase: resources
+      - path: Resources/valley.ibl
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.exact3.valley
+        DEVELOPMENT_TEAM: C8D8QTF339
+        CODE_SIGN_STYLE: Automatic
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "4"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_CFBundleDisplayName: "Alpine Valley"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/ValleyBridge-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../valley-core/include"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
+          - "$(SRCROOT)/../target/aarch64-apple-ios-sim/release"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
+          - "$(SRCROOT)/../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "-lvalley_core"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreMotion"
+          - "-framework"
+          - "AVFoundation"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: true
+        INFOPLIST_KEY_UILaunchScreen_Generation: true
+        INFOPLIST_KEY_UIStatusBarHidden: true
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait"
+        INFOPLIST_KEY_NSMotionUsageDescription: "Optional tilt-to-look camera motion and AirPods Spatial Audio head tracking while exploring the alpine valley."
+        ENABLE_BITCODE: false
+        GENERATE_INFOPLIST_FILE: true

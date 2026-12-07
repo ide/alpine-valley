@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="peakShade" x1="30%" y1="0%" x2="60%" y2="100%">
+      <stop offset="0%" stop-color="#7BAFD9"/>
+      <stop offset="100%" stop-color="#3E6E9C"/>
+    </linearGradient>
+    <linearGradient id="peakSun" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#D9EEFC"/>
+      <stop offset="100%" stop-color="#87BAE2"/>
+    </linearGradient>
+    <linearGradient id="peakRight" x1="40%" y1="0%" x2="60%" y2="100%">
+      <stop offset="0%" stop-color="#8AB9DF"/>
+      <stop offset="100%" stop-color="#487AA8"/>
+    </linearGradient>
+  </defs>
+  <!-- Secondary eastern alpine ridge (tucked cleanly behind upper hillside) -->
+  <path d="M490 660 L724 316 Q742 290 760 316 L1010 660 Z" fill="url(#peakRight)"/>
+  <path d="M742 304 L832 468 L776 446 L742 490 L706 436 L662 456 Z" fill="#F2F9FF"/>
+  <path d="M742 304 L706 436 L662 456 Z" fill="#CBE4F8"/>
+
+  <!-- Hero central snow-capped alpine summit -->
+  <path d="M126 660 L460 198 Q482 168 504 198 L830 660 Z" fill="url(#peakShade)"/>
+  <path d="M482 184 L504 198 L830 660 L534 660 L504 432 Z" fill="url(#peakSun)"/>
+  <!-- Sculpted sunlit snow cap -->
+  <path d="M482 184 L608 386 L552 366 L524 426 L492 374 L444 418 L412 366 L356 396 Z" fill="#FFFFFF"/>
+  <!-- Cool glacier shadow facet -->
+  <path d="M482 184 L444 418 L412 366 L356 396 Z" fill="#D2E9FA"/>
+</svg>

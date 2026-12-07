@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="hillGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#298456"/>
+      <stop offset="100%" stop-color="#114C34"/>
+    </linearGradient>
+    <linearGradient id="leftPine" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#196643"/>
+      <stop offset="100%" stop-color="#0B3B28"/>
+    </linearGradient>
+    <linearGradient id="rightPine" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#165C3C"/>
+      <stop offset="100%" stop-color="#083020"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Continuous sweeping valley floor & foothills (zero center seam) -->
+  <path d="M0 512 Q245 480 512 608 Q780 480 1024 512 L1024 1024 L0 1024 Z" fill="url(#hillGrad)"/>
+
+  <!-- Left evergreen canyon slope with crisp layered conifer silhouettes -->
+  <path d="
+    M0 456
+    L64 532 L40 532 L106 606 L80 606 L146 676
+    L188 584 L240 656 L216 656 L276 726
+    L318 652 L364 716 L342 716 L396 774
+    Q418 812 390 872
+    Q352 948 286 1024
+    L0 1024 Z" fill="url(#leftPine)"/>
+
+  <!-- Right evergreen canyon slope -->
+  <path d="
+    M1024 446
+    L958 524 L982 524 L914 600 L940 600 L872 672
+    L830 580 L776 654 L800 654 L738 724
+    L696 650 L648 716 L670 716 L614 776
+    Q592 816 624 878
+    Q668 952 738 1024
+    L1024 1024 Z" fill="url(#rightPine)"/>
+
+  <!-- Sunlit foreground spruce rim accents -->
+  <path d="M0 668 L78 746 L48 746 L136 838 L102 838 L212 952 L174 952 L248 1024 L0 1024 Z" fill="#2A8C58"/>
+  <path d="M1024 660 L944 740 L974 740 L884 834 L918 834 L806 950 L844 950 L772 1024 L1024 1024 Z" fill="#227A4C"/>
+</svg>

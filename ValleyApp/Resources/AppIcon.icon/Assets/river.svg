@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="riverGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#A6FFF5"/>
+      <stop offset="32%" stop-color="#2CE2D0"/>
+      <stop offset="72%" stop-color="#12A8B8"/>
+      <stop offset="100%" stop-color="#0B7591"/>
+    </linearGradient>
+  </defs>
+  <!-- Luminous winding S-curve glacier-fed alpine river -->
+  <path d="
+    M512 600
+    C558 638, 578 682, 534 736
+    C488 790, 446 836, 514 908
+    C564 960, 646 992, 748 1024
+    L278 1024
+    C348 946, 374 888, 398 830
+    C424 770, 476 728, 496 682
+    C512 644, 496 618, 488 600 Z" fill="url(#riverGrad)"/>
+  <!-- Bright sunlit current sheen lines -->
+  <path d="M506 640 C528 672, 524 704, 492 740 C460 774, 434 818, 464 876 C488 922, 550 966, 616 1002" fill="none" stroke="#E5FFFC" stroke-width="16" stroke-linecap="round" opacity="0.78"/>
+  <path d="M466 806 C452 840, 460 874, 498 920" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.72"/>
+</svg>

@@ -1,0 +1,91 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.07059,0.26667,0.56863,1.00000",
+      "srgb:0.32157,0.74510,0.89020,1.00000"
+    ]
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.03922,0.08235,0.18431,1.00000",
+          "srgb:0.11765,0.24706,0.44314,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "bird.svg",
+          "name": "Soaring Bird"
+        }
+      ],
+      "name": "Wildlife",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.35
+      },
+      "specular": true
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "river.svg",
+          "name": "Turquoise River"
+        }
+      ],
+      "name": "River",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.3
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.15
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "forest.svg",
+          "name": "Evergreen Canyon"
+        }
+      ],
+      "name": "Forest",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.3
+      },
+      "specular": true
+    },
+    {
+      "layers": [
+        {
+          "image-name": "peaks.svg",
+          "name": "Snow Peaks"
+        },
+        {
+          "glass": true,
+          "image-name": "sun_glow.svg",
+          "name": "Alpine Sun"
+        }
+      ],
+      "name": "Mountains",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.25
+      },
+      "specular": true
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

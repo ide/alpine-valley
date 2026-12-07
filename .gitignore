@@ -1,0 +1,18 @@
+# Rust build outputs
+/target/
+
+# Pre-baked binary asset packs (regenerate with scripts/ + valley-bake)
+*.vpak
+*.ibl
+
+# Raw/downloaded assets and Python caches
+/assets/
+/cache/
+/venv/
+__pycache__/
+*.pyc
+
+# Generated Xcode project & copied static libraries
+/ValleyApp/ValleyApp.xcodeproj/
+/ValleyApp/Libs/
+.DS_Store

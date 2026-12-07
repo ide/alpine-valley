@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sunFill" x1="30%" y1="10%" x2="70%" y2="90%">
+      <stop offset="0%" stop-color="#FFFDF2"/>
+      <stop offset="55%" stop-color="#FFE394"/>
+      <stop offset="100%" stop-color="#FFAE4A"/>
+    </linearGradient>
+  </defs>
+  <!-- Crisp luminous alpine sun disc (Liquid Glass adds natural specular & glow) -->
+  <circle cx="716" cy="256" r="78" fill="url(#sunFill)"/>
+</svg>

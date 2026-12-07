@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Soaring alpine eagle gliding in open upper-left sky -->
+  <path d="
+    M178 272
+    C216 236, 260 238, 286 274
+    C312 236, 358 228, 398 252
+    C360 254, 324 270, 294 306
+    C290 311, 282 311, 278 306
+    C252 276, 218 268, 178 272 Z" fill="#FFFFFF"/>
+</svg>

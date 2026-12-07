@@ -1,0 +1,12 @@
+[package]
+name = "valley-bake"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+exact-game-asset = { git = "https://github.com/expo/exact3.git", rev = "bfb2307a6dbb91159de52b8b629e75b458b9a68b" }
+exact-game-asset-bake = { git = "https://github.com/expo/exact3.git", rev = "bfb2307a6dbb91159de52b8b629e75b458b9a68b" }
+exact-game-clips = { git = "https://github.com/expo/exact3.git", rev = "bfb2307a6dbb91159de52b8b629e75b458b9a68b" }
+exact-game-core = { git = "https://github.com/expo/exact3.git", rev = "bfb2307a6dbb91159de52b8b629e75b458b9a68b" }
+ctt-astcenc = { version = "0.6.1", features = ["rayon"] }
+lz4_flex = "0.11"
