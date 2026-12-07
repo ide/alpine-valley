@@ -404,8 +404,8 @@ def build_terrain():
     nrm = np.stack([nx * inv_l, ny * inv_l, nz * inv_l], axis=-1).reshape(-1, 3)
 
     pos = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
-    # Geodesic surface arc-length UVs (eliminates vertical stretching on steep riverbanks!)
-    # Offset by +128.0 to activate Voronoi stochastic anti-tiling in model_sampling.wgsl!
+    # Geodesic surface arc-length UVs centered at (0, 0) for full float32 texel precision
+    # and zero vertical stretching on steep riverbanks.
     dx_step = np.diff(xx, axis=1)
     dy_x = np.diff(yy, axis=1)
     ds_x = np.sqrt(dx_step * dx_step + dy_x * dy_x)
@@ -429,10 +429,10 @@ def build_terrain():
     ax_f = arc_x.reshape(-1)
     az_f = arc_z.reshape(-1)
 
-    uv_ground = np.stack([ax_f / 2.8 + 256.0, az_f / 2.8 + 256.0], axis=-1).astype(np.float32)
+    uv_ground = np.stack([ax_f / 2.8, az_f / 2.8], axis=-1).astype(np.float32)
 
-    # Seamless geodesic mountain UVs (8.5m scale + Voronoi stochastic anti-tiling -> zero repetition!)
-    uv_mountain = np.stack([ax_f / 8.5 + 256.0, az_f / 8.5 + 256.0], axis=-1).astype(np.float32)
+    # Seamless geodesic mountain UVs (8.5m scale, centered around origin for float32 precision)
+    uv_mountain = np.stack([ax_f / 8.5, az_f / 8.5], axis=-1).astype(np.float32)
 
     # Rich multi-octave macro biome painting: deep moss hollows, golden-russet heather, earthy trails & pine shadows!
     macro1 = 0.5 + 0.5 * np.sin(x_f * 0.095 + 0.4) * np.cos(z_f * 0.088 - 0.3)
@@ -502,7 +502,7 @@ def build_terrain():
         if m in (2, 3):
             u_out = uv_mountain[used]
         elif m == 1:
-            u_out = np.stack([ax_f[used] / 1.4 + 256.0, az_f[used] / 1.4 + 256.0], axis=-1).astype(np.float32)
+            u_out = np.stack([ax_f[used] / 1.4, az_f[used] / 1.4], axis=-1).astype(np.float32)
         else:
             u_out = uv_ground[used]
         prims.append(

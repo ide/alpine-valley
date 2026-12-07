@@ -13,6 +13,7 @@ struct ValleyApp: App {
 struct ValleyContentView: View {
     @StateObject private var controller = ValleyController()
     @State private var showTimeDrawer = false
+    @State private var showAudioDrawer = false
     @State private var hudDimmed = false
     @State private var showHint = true
     @State private var fadeWorkItem: DispatchWorkItem?
@@ -77,6 +78,60 @@ struct ValleyContentView: View {
                         .padding(.bottom, 12)
                     }
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+
+                // Expandable Spatial Audio & AirPods Head-Tracking Drawer
+                if showAudioDrawer {
+                    HStack(spacing: 10) {
+                        Button {
+                            controller.toggleAudio()
+                            wakeHud()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: controller.audioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                Text(controller.audioMuted ? "Sound Off" : "Spatial Audio")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(controller.audioMuted ? .white.opacity(0.65) : .black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(controller.audioMuted ? Color.white.opacity(0.14) : Color.white, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            controller.toggleHeadTracking()
+                            wakeHud()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: controller.headTrackingEnabled ? "person.spatialaudio.fill" : "headphones")
+                                Text(
+                                    controller.spatialHeadTracking
+                                        ? "Head Track · Live"
+                                        : (controller.headTrackingEnabled ? "Head Track On" : "Head Track Off")
+                                )
+                                .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(controller.headTrackingEnabled && !controller.audioMuted ? .black : .white.opacity(0.75))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                controller.headTrackingEnabled && !controller.audioMuted
+                                    ? Color.white
+                                    : Color.white.opacity(0.14),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controller.audioMuted)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 // Expandable 24-Hour Time-of-Day Scrubber Drawer
@@ -151,6 +206,7 @@ struct ValleyContentView: View {
                     Button {
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
                             showTimeDrawer.toggle()
+                            if showTimeDrawer { showAudioDrawer = false }
                         }
                         wakeHud()
                     } label: {
@@ -167,14 +223,17 @@ struct ValleyContentView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // Subtle Spatial Audio & Gyro Toggles
+                    // Subtle Spatial Audio & Head-Tracking Drawer Toggle
                     CircleIconButton(
                         icon: controller.audioMuted
                             ? "speaker.slash.fill"
                             : (controller.spatialHeadTracking ? "person.spatialaudio.fill" : "speaker.wave.2.fill"),
-                        active: !controller.audioMuted
+                        active: !controller.audioMuted || showAudioDrawer
                     ) {
-                        controller.toggleAudio()
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                            showAudioDrawer.toggle()
+                            if showAudioDrawer { showTimeDrawer = false }
+                        }
                         wakeHud()
                     }
 
@@ -183,7 +242,7 @@ struct ValleyContentView: View {
                         wakeHud()
                     }
                 }
-                .opacity(hudDimmed && !showTimeDrawer ? 0.38 : 1.0)
+                .opacity(hudDimmed && !showTimeDrawer && !showAudioDrawer ? 0.38 : 1.0)
                 .animation(.easeInOut(duration: 0.35), value: hudDimmed)
                 .padding(.bottom, 16)
             }

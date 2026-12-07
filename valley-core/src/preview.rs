@@ -6,7 +6,31 @@ use exact_gpu_device::Capabilities;
 use exact_gpu_wgpu::WgpuDevice;
 use std::fs;
 use std::path::Path;
-use valley_core::{UpscaleMode, ValleyEngine};
+use valley_core::{OutputMode, UpscaleMode, ValleyEngine};
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x3ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xff << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
 
 fn write_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -28,6 +52,67 @@ fn main() {
     let vpak = Path::new(&vpak_path);
     let ibl = Path::new(&ibl_path);
 
+    if args.iter().any(|a| a == "--edr") {
+        let size = [786u32, 1704u32];
+        let headroom = 4.0_f32;
+        let gpu = pollster::block_on(WgpuDevice::new(Capabilities::TEXTURE_COMPRESSION_ASTC))
+            .expect("headless gpu");
+        let mut engine = ValleyEngine::new_with_options(
+            vpak,
+            ibl,
+            size,
+            gpu,
+            false,
+            UpscaleMode::Fsr3,
+            OutputMode::Edr { headroom },
+        )
+        .expect("ValleyEngine::new_with_options(EDR)");
+        engine.state.time_paused = true;
+        engine.state.hour = 9.4;
+        while !engine.streaming_complete() {
+            let _ = engine.render_step(1.0 / 60.0, false);
+        }
+        for _ in 0..8 {
+            let _ = engine.render_step(1.0 / 60.0, false);
+        }
+        let (telem, bytes) = engine.render_step(1.0 / 60.0, true);
+        let raw = bytes.expect("EDR float16 readback");
+        let mut max_rgb = 0.0_f32;
+        let mut above_sdr = 0usize;
+        let mut nan_count = 0usize;
+        let mut total_px = 0usize;
+        for px in raw.chunks_exact(8) {
+            total_px += 1;
+            let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+            let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+            let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+            if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                nan_count += 1;
+                continue;
+            }
+            let peak = r.max(g).max(b);
+            if peak > max_rgb {
+                max_rgb = peak;
+            }
+            if peak > 1.01 {
+                above_sdr += 1;
+            }
+        }
+        println!(
+            "EDR verify ({}x{}, headroom={headroom:.1}x): max_rgb={max_rgb:.3}, hdr_pixels={above_sdr}/{total_px} ({:.1}%), non_finite={nan_count}, smooth_ms={:.2}",
+            size[0],
+            size[1],
+            (above_sdr as f64 / total_px.max(1) as f64) * 100.0,
+            telem.frame_ms
+        );
+        assert_eq!(nan_count, 0, "EDR output must have zero non-finite pixels");
+        assert!(
+            max_rgb > 1.05 && max_rgb <= headroom + 0.05,
+            "EDR peak {max_rgb} should exceed SDR 1.0 and respect headroom {headroom}"
+        );
+        return;
+    }
+
     if args.iter().any(|a| a == "--profile") {
         let size = [786u32, 1704u32]; // 2x Retina iPhone display (524x1136 FSR3 Quality render)
         let gpu = pollster::block_on(WgpuDevice::new(Capabilities::TEXTURE_COMPRESSION_ASTC))
@@ -37,18 +122,20 @@ fn main() {
         println!("STARTUP_MS: {:.1}", t0.elapsed().as_secs_f64() * 1000.0);
         engine.state.time_paused = true;
         engine.state.hour = 9.4;
-        for f in 0..25 {
+        for f in 0..30 {
             let tf = std::time::Instant::now();
-            let (telem, bytes) = engine.render_step(1.0 / 60.0, f >= 20);
-            if f == 24 {
+            let (telem, bytes) = engine.render_step(1.0 / 60.0, f >= 25);
+            if f == 29 {
                 write_ppm("/tmp/iphone_2x.ppm", size[0], size[1], &bytes.unwrap());
             }
-            if f < 6 || f >= 20 {
+            if !(10..25).contains(&f) {
                 println!(
-                    "frame {:02}: wall={:.2}ms smooth={:.2}ms",
+                    "frame {:02}: wall={:.2}ms smooth={:.2}ms streamed={} river_occ={:.2}",
                     f,
                     tf.elapsed().as_secs_f64() * 1000.0,
-                    telem.frame_ms
+                    telem.frame_ms,
+                    engine.streaming_complete(),
+                    telem.river_occlusion
                 );
             }
         }
@@ -67,7 +154,7 @@ fn main() {
             let mut engine = ValleyEngine::new_with_mode(vpak, ibl, size, gpu, false, mode).expect("ValleyEngine");
             engine.state.time_paused = true;
             engine.state.hour = 9.4;
-            for _ in 0..22 {
+            while !engine.streaming_complete() {
                 let _ = engine.render_step(1.0 / 30.0, false);
             }
             for _ in 0..settle {
@@ -87,7 +174,7 @@ fn main() {
     engine.state.time_paused = true;
 
     // Stream all GPU assets resident before capturing previews
-    for _ in 0..22 {
+    while !engine.streaming_complete() {
         let _ = engine.render_step(1.0 / 30.0, false);
     }
 

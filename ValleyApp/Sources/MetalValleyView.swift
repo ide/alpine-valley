@@ -10,6 +10,7 @@ final class ValleyController: ObservableObject {
     @Published var timePaused: Bool = false
     @Published var gyroEnabled: Bool = false
     @Published var audioMuted: Bool = false
+    @Published var headTrackingEnabled: Bool = true
     @Published var spatialHeadTracking: Bool = false
     @Published var autoGlide: Bool = false
     @Published var fps: Int = 60
@@ -49,6 +50,12 @@ final class ValleyController: ObservableObject {
     func toggleAudio() {
         audioMuted.toggle()
         audio.setMuted(audioMuted)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func toggleHeadTracking() {
+        headTrackingEnabled.toggle()
+        audio.setHeadTrackingEnabled(headTrackingEnabled)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 

@@ -47,12 +47,18 @@ typedef struct ValleyFrameTelemetry {
     float deer_pos[3];
     /// Normalized 2D horizontal wind direction (x, z).
     float wind_dir[2];
+    /// Analytical terrain hill/ridge occlusion between listener and river in [0.0, 1.0].
+    float river_occlusion;
     /// True while in Fly mode, false while walking.
     bool flying;
     /// True if nearest bird is a riverside songbird, false if soaring canyon raptor/owl.
     bool bird_is_songbird;
+    /// True if nearest bird is actively flapping (false when soaring/gliding).
+    bool bird_flapping;
     /// True if nearest deer is actively walking through grass.
     bool deer_walking;
+    /// Nearest deer behavior state: 0 = grazing, 1 = idle/scanning, 2 = walking.
+    uint8_t deer_state;
 } ValleyFrameTelemetry;
 
 /// Creates the Metal surface & WgpuDevice for a UIKit UIView (`__bridge void *`).

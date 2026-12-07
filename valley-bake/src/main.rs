@@ -89,31 +89,33 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn transcode_picture_astc4x4(
+fn transcode_picture_astc(
     rgba_record: &[u8],
+    encoding: PicEncoding,
     ctx_srgb: &mut AstcContext,
     ctx_linear: &mut AstcContext,
 ) -> Vec<u8> {
     let mips = Mips::read(rgba_record).expect("read baked RGBA8 model picture");
     let ctx = if mips.srgb { ctx_srgb } else { ctx_linear };
-    let mut out = Vec::with_capacity(PicEncoding::Astc4x4.chain_bytes(mips.size));
+    let block = encoding.block_size();
+    let mut out = Vec::with_capacity(encoding.chain_bytes(mips.size));
     for level in 0..mips.levels() {
         let (side, rgba) = mips.level(level).expect("mip level");
-        // Pad 2x2 and 1x1 tail mips to 4x4 by clamping edge texels.
-        let (dim, mut buf): (u32, Vec<u8>) = if side >= 4 {
+        // Pad tail mips smaller than the ASTC block size by clamping edge texels.
+        let (dim, mut buf): (u32, Vec<u8>) = if side >= block {
             (side, rgba.to_vec())
         } else {
-            let mut padded = vec![0u8; 4 * 4 * 4];
-            for y in 0..4u32 {
+            let mut padded = vec![0u8; (block * block * 4) as usize];
+            for y in 0..block {
                 let sy = y.min(side - 1);
-                for x in 0..4u32 {
+                for x in 0..block {
                     let sx = x.min(side - 1);
                     let src = ((sy * side + sx) * 4) as usize;
-                    let dst = ((y * 4 + x) * 4) as usize;
+                    let dst = ((y * block + x) * 4) as usize;
                     padded[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
                 }
             }
-            (4, padded)
+            (block, padded)
         };
         let mut slice_ptr = buf.as_mut_ptr() as *mut c_void;
         let mut img = astcenc_image {
@@ -123,15 +125,15 @@ fn transcode_picture_astc4x4(
             data_type: astcenc_type_ASTCENC_TYPE_U8,
             data: &mut slice_ptr as *mut *mut c_void,
         };
-        let blocks = dim / 4;
+        let blocks = dim.div_ceil(block);
         let mut encoded = vec![0u8; (blocks * blocks * 16) as usize];
         ctx.compress(&mut img, AstcSwizzle::IDENTITY, &mut encoded)
             .expect("astcenc compress");
         ctx.compress_reset().expect("astcenc reset");
         out.extend_from_slice(&encoded);
     }
-    model_picture::write_encoded(mips.size, mips.srgb, PicEncoding::Astc4x4, &out)
-        .expect("write ASTC4x4 model picture")
+    model_picture::write_encoded(mips.size, mips.srgb, encoding, &out)
+        .expect("write ASTC model picture")
 }
 
 fn record_digest(bytes: &[u8]) -> u64 {
@@ -155,7 +157,7 @@ fn main() {
     let mobile = !args.iter().any(|a| a == "--desktop");
 
     let clusters = load_clusters(&src_dir, mobile);
-    let mut model_names: Vec<String> = [
+    let hero_models: [&str; 13] = [
         "valley_terrain.glb",
         "valley_rocks.glb",
         "alpine_fir_lod0.glb",
@@ -169,17 +171,27 @@ fn main() {
         "owl_anim.glb",
         "songbird_anim.glb",
         "fox.glb",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect();
+    ];
+    let mut model_names: Vec<String> = hero_models.iter().map(|s| (*s).to_string()).collect();
 
+    // Progressive streaming groups:
+    // - "start": terrain, rocks, hero foreground trees, and animated fauna (rendered on frame 0)
+    // - "forest": background/midground forest LOD clusters
+    // - "undergrowth": grass, fern, and wildflower clusters
+    let mut group_for_model: BTreeMap<String, &'static str> = BTreeMap::new();
     for c in &clusters {
-        if !model_names.contains(&c.lod0) {
-            model_names.push(c.lod0.clone());
-        }
-        if !model_names.contains(&c.lod1) {
-            model_names.push(c.lod1.clone());
+        let grp = if c.material < 0 || c.lod0.starts_with("ucluster_") {
+            "undergrowth"
+        } else {
+            "forest"
+        };
+        for name in [&c.lod0, &c.lod1] {
+            if !model_names.contains(name) {
+                model_names.push(name.clone());
+            }
+            if !hero_models.contains(&name.as_str()) {
+                group_for_model.entry(name.clone()).or_insert(grp);
+            }
         }
     }
 
@@ -207,6 +219,15 @@ fn main() {
             if name.ends_with(".glb") || name.ends_with(".png") {
                 files.push((name, fs::read(&path).expect("read file")));
             }
+        }
+    }
+    let single_group = args.iter().any(|a| a == "--single-group");
+    if !single_group {
+        for (model_name, grp) in &group_for_model {
+            files.push((
+                format!("{model_name}.import"),
+                format!("group \"{grp}\"\n").into_bytes(),
+            ));
         }
     }
 
@@ -248,9 +269,10 @@ fn main() {
     }
 
     let use_astc = !args.iter().any(|a| a == "--rgba8");
+    let compact_srgb = args.iter().any(|a| a == "--compact-srgb");
     let (final_catalogue, final_records) = if use_astc {
         let t_astc = Instant::now();
-        let cfg_srgb = ctt_astcenc::config_init(
+        let cfg_srgb_4x4 = ctt_astcenc::config_init(
             AstcProfile::LdrSrgb,
             4,
             4,
@@ -258,8 +280,8 @@ fn main() {
             AstcPreset::Medium,
             AstcFlags::empty(),
         )
-        .expect("astcenc srgb config");
-        let cfg_linear = ctt_astcenc::config_init(
+        .expect("astcenc srgb 4x4 config");
+        let cfg_linear_4x4 = ctt_astcenc::config_init(
             AstcProfile::Ldr,
             4,
             4,
@@ -267,51 +289,88 @@ fn main() {
             AstcPreset::Medium,
             AstcFlags::USE_DECODE_UNORM8,
         )
-        .expect("astcenc linear config");
-        let mut ctx_srgb = AstcContext::new_parallel(&cfg_srgb).expect("astcenc srgb ctx");
-        let mut ctx_linear = AstcContext::new_parallel(&cfg_linear).expect("astcenc linear ctx");
+        .expect("astcenc linear 4x4 config");
+        let cfg_srgb_8x8 = ctt_astcenc::config_init(
+            AstcProfile::LdrSrgb,
+            8,
+            8,
+            1,
+            AstcPreset::Medium,
+            AstcFlags::empty(),
+        )
+        .expect("astcenc srgb 8x8 config");
+        let mut ctx_srgb_4x4 =
+            AstcContext::new_parallel(&cfg_srgb_4x4).expect("astcenc srgb 4x4 ctx");
+        let mut ctx_linear_4x4 =
+            AstcContext::new_parallel(&cfg_linear_4x4).expect("astcenc linear 4x4 ctx");
+        let mut ctx_srgb_8x8 =
+            AstcContext::new_parallel(&cfg_srgb_8x8).expect("astcenc srgb 8x8 ctx");
 
         let cat = Catalogue::read(&baked.catalogue).expect("read baked catalogue");
         let mut entries: Vec<Entry> = (0..cat.len()).map(|i| cat.entry(i).unwrap()).collect();
 
-        // Map old picture digest -> (new digest, ASTC bytes)
-        let mut pic_map: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
+        // Map old picture digest -> (new digest, encoding, ASTC bytes).
+        // Linear normal/ARM pools always stay ASTC 4x4 for crisp surface shading;
+        // sRGB pools default to ASTC 4x4 (pass --compact-srgb to use ASTC 8x8 on 1024px sRGB).
+        let mut pic_map: HashMap<u64, (u64, PicEncoding, Vec<u8>)> = HashMap::new();
         let mut rgba_pic_bytes = 0usize;
         let mut astc_pic_bytes = 0usize;
         let mut mesh_bytes = 0usize;
         for (digest, bytes) in &baked.records {
             if bytes.len() >= 16 && &bytes[..4] == b"EXAR" && bytes[4] == 6 {
                 rgba_pic_bytes += bytes.len();
-                let astc = transcode_picture_astc4x4(bytes, &mut ctx_srgb, &mut ctx_linear);
+                let mips = Mips::read(bytes).expect("read baked RGBA8 model picture");
+                let (enc, astc) = if compact_srgb && mips.srgb && mips.size >= 1024 {
+                    (
+                        PicEncoding::Astc8x8,
+                        transcode_picture_astc(
+                            bytes,
+                            PicEncoding::Astc8x8,
+                            &mut ctx_srgb_8x8,
+                            &mut ctx_linear_4x4,
+                        ),
+                    )
+                } else {
+                    (
+                        PicEncoding::Astc4x4,
+                        transcode_picture_astc(
+                            bytes,
+                            PicEncoding::Astc4x4,
+                            &mut ctx_srgb_4x4,
+                            &mut ctx_linear_4x4,
+                        ),
+                    )
+                };
                 astc_pic_bytes += astc.len();
                 let new_digest = record_digest(&astc);
-                pic_map.insert(*digest, (new_digest, astc));
+                pic_map.insert(*digest, (new_digest, enc, astc));
             } else {
                 mesh_bytes += bytes.len();
             }
         }
         for e in &mut entries {
             if e.kind == Kind::ModelPicture {
-                let (new_digest, astc) = pic_map
+                let (new_digest, enc, astc) = pic_map
                     .get(&e.digest)
                     .expect("model picture record present");
                 e.digest = *new_digest;
                 e.bytes = astc.len() as u32;
-                e.keepers = PicEncoding::Astc4x4 as u32;
+                e.keepers = *enc as u32;
             }
         }
         let new_catalogue = catalogue::write(cat.layer, cat.pools, &entries, &[]);
         let mut new_records = Vec::with_capacity(baked.records.len());
         for (digest, bytes) in baked.records {
-            if let Some((new_digest, astc)) = pic_map.remove(&digest) {
+            if let Some((new_digest, _, astc)) = pic_map.remove(&digest) {
                 new_records.push((new_digest, astc));
             } else {
                 new_records.push((digest, bytes.to_vec()));
             }
         }
         println!(
-            "ASTC 4x4 compressed {} pictures in {:.2}s: textures {:.2} MB -> {:.2} MB (meshes {:.2} MB)",
+            "ASTC compressed {} pictures (compact_srgb={}) in {:.2}s: textures {:.2} MB -> {:.2} MB (meshes {:.2} MB)",
             entries.iter().filter(|e| e.kind == Kind::ModelPicture).count(),
+            compact_srgb,
             t_astc.elapsed().as_secs_f64(),
             rgba_pic_bytes as f64 / (1024.0 * 1024.0),
             astc_pic_bytes as f64 / (1024.0 * 1024.0),

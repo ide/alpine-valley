@@ -7,6 +7,7 @@ import os
 /// non-blocking `os_unfair_lock_trylock` (zero priority inversion, zero audio-thread allocation).
 private struct SpatialAudioSnapshot {
     var riverDist: Float = 12.0
+    var riverOcclusion: Float = 0.0
     var windGust: Float = 0.42
     var altitude: Float = 1.8
     var dayFactor: Float = 1.0
@@ -17,7 +18,9 @@ private struct SpatialAudioSnapshot {
     var deerDist: Float = 14.0
     var flying: Bool = false
     var birdIsSongbird: Bool = true
+    var birdFlapping: Bool = false
     var deerWalking: Bool = false
+    var deerState: UInt8 = 0
     var muted: Bool = false
 }
 
@@ -70,6 +73,19 @@ private struct WildlifeDSP {
     var owlAge: Float = 10.0
     var owlPhase: Float = 0
     var owlBreathLP: Float = 0
+    // Close-range wingbeat air whoosh when bird is flapping nearby
+    var wingPhase: Float = 0
+    var wingLP: Float = 0
+    var wingEnv: Float = 0
+}
+
+private struct DeerDSP {
+    var rng: UInt32 = 0x3D91_A4F7
+    var t: Float = 0
+    var rustleLP: Float = 0
+    var rustleEnv: Float = 0
+    var grazeTimer: Float = 1.4
+    var grazeEnv: Float = 0
 }
 
 private struct MeadowDSP {
@@ -79,9 +95,6 @@ private struct MeadowDSP {
     var cPhase1: Float = 0
     var cPhase2: Float = 0
     var cPhase3: Float = 0
-    // Deer grass rustle
-    var rustleLP: Float = 0
-    var rustleEnv: Float = 0
     // Ground footsteps
     var stepAccum: Float = 0
     var stepEnv: Float = 0
@@ -124,6 +137,7 @@ final class AmbientAudioEngine {
     private var riverNode: AVAudioSourceNode?
     private var windNode: AVAudioSourceNode?
     private var wildlifeNode: AVAudioSourceNode?
+    private var deerNode: AVAudioSourceNode?
     private var meadowNode: AVAudioSourceNode?
 
     // Pre-allocated C-style lock & DSP states (no Swift ARC or heap allocs on audio thread)
@@ -132,6 +146,7 @@ final class AmbientAudioEngine {
     private let riverState = UnsafeMutablePointer<RiverDSP>.allocate(capacity: 1)
     private let windState = UnsafeMutablePointer<WindDSP>.allocate(capacity: 1)
     private let wildlifeState = UnsafeMutablePointer<WildlifeDSP>.allocate(capacity: 1)
+    private let deerState = UnsafeMutablePointer<DeerDSP>.allocate(capacity: 1)
     private let meadowState = UnsafeMutablePointer<MeadowDSP>.allocate(capacity: 1)
 
     // Live AirPods / spatial headphones head tracking
@@ -143,6 +158,7 @@ final class AmbientAudioEngine {
         m31: 0, m32: 0, m33: 1
     )
     private var headTrackingLive: Bool = false
+    private var headTrackingEnabled: Bool = true
     var onHeadTrackingChanged: ((Bool) -> Void)?
 
     private var isStarted: Bool = false
@@ -154,6 +170,7 @@ final class AmbientAudioEngine {
         riverState.initialize(to: RiverDSP())
         windState.initialize(to: WindDSP())
         wildlifeState.initialize(to: WildlifeDSP())
+        deerState.initialize(to: DeerDSP())
         meadowState.initialize(to: MeadowDSP())
         headLock.initialize(to: os_unfair_lock())
     }
@@ -170,6 +187,8 @@ final class AmbientAudioEngine {
         windState.deallocate()
         wildlifeState.deinitialize(count: 1)
         wildlifeState.deallocate()
+        deerState.deinitialize(count: 1)
+        deerState.deallocate()
         meadowState.deinitialize(count: 1)
         meadowState.deallocate()
         headLock.deinitialize(count: 1)
@@ -212,11 +231,13 @@ final class AmbientAudioEngine {
                 memset(out, 0, n * MemoryLayout<Float>.size)
                 return noErr
             }
-            // Distance-dependent air absorption: close boulders = sparkling highs, distant = warm roar
+            // Distance-dependent air absorption + analytical terrain hill occlusion:
+            // close unobstructed boulders = sparkling highs; behind a ridge = warm muffled roar
             let distNorm = min(rCached.riverDist / 45.0, 1.0)
-            let targetGain: Float = 0.42
-            let targetCutoff: Float = 0.34 - distNorm * 0.24
-            let sparkleMix: Float = 0.42 * (1.0 - distNorm * 0.72)
+            let occ = max(0.0, min(1.0, rCached.riverOcclusion))
+            let targetGain: Float = 0.42 * (1.0 - occ * 0.45)
+            let targetCutoff: Float = max(0.035, (0.34 - distNorm * 0.24) * (1.0 - occ * 0.72))
+            let sparkleMix: Float = 0.42 * (1.0 - distNorm * 0.72) * (1.0 - occ * 0.85)
 
             var st = rState.pointee
             for i in 0..<n {
@@ -319,10 +340,11 @@ final class AmbientAudioEngine {
             let day = bCached.dayFactor
             let night = bCached.nightFactor
 
-            // Fast silence gate when no voice is speaking and timers aren't about to trigger
+            // Fast silence gate when no voice or wingbeat is active and timers aren't about to trigger
+            let wantWing = bCached.birdFlapping && bCached.birdDist < 22.0
             let birdIdle = day <= 0.12 || (st.birdAge >= st.birdDur && st.birdTimer > blockSec)
             let owlIdle = night <= 0.18 || (st.owlAge >= 1.45 && st.owlTimer > blockSec)
-            if birdIdle && owlIdle {
+            if birdIdle && owlIdle && !wantWing && st.wingEnv < 0.001 {
                 if day > 0.12 { st.birdTimer -= blockSec }
                 if night > 0.18 { st.owlTimer -= blockSec }
                 bState.pointee = st
@@ -332,8 +354,22 @@ final class AmbientAudioEngine {
             }
 
             let doppler = bCached.birdDoppler
+            let wingProx = max(0.0, 1.0 - bCached.birdDist / 22.0)
+            let wingRate: Float = bCached.birdIsSongbird ? 5.6 : 2.6
             for i in 0..<n {
                 var sig: Float = 0.0
+
+                // Subtle close-range wingbeat air whoosh when a bird flaps nearby
+                let targetWing: Float = wantWing ? wingProx * 0.065 : 0.0
+                st.wingEnv += 0.0012 * (targetWing - st.wingEnv)
+                if st.wingEnv > 0.0006 {
+                    st.wingPhase += 6.2831853 * wingRate * invSr
+                    if st.wingPhase > 628.3185 { st.wingPhase -= 628.3185 }
+                    let pulse = max(0.0, sinf(st.wingPhase))
+                    let w = fastWhite(&st.rng)
+                    st.wingLP += 0.09 * (w - st.wingLP)
+                    sig += st.wingLP * pulse * pulse * st.wingEnv
+                }
 
                 // Daytime alpine songbird / canyon hawk calls positioned at real 3D bird_pos
                 if day > 0.12 {
@@ -416,7 +452,61 @@ final class AmbientAudioEngine {
             return noErr
         }
 
-        // 4. Meadow Life (Night Crickets, Deer Grass Rustle, & Soft Ground Footsteps) Emitter
+        // 4. Dedicated 3D Living Deer Emitter (anchored independently at live deer_pos)
+        let dState = deerState
+        var dCached = SpatialAudioSnapshot()
+        let dNode = AVAudioSourceNode(format: monoFormat) { isSilence, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard let out = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            if os_unfair_lock_trylock(lockPtr) {
+                dCached = snapPtr.pointee
+                os_unfair_lock_unlock(lockPtr)
+            }
+            let n = Int(frameCount)
+            let walking = (dCached.deerState == 2 || dCached.deerWalking) && dCached.deerDist < 18.0
+            let grazing = dCached.deerState == 0 && dCached.deerDist < 12.0
+            if dCached.muted || (!walking && !grazing && dState.pointee.rustleEnv < 0.001 && dState.pointee.grazeEnv < 0.001) {
+                isSilence.pointee = true
+                memset(out, 0, n * MemoryLayout<Float>.size)
+                return noErr
+            }
+            var st = dState.pointee
+            let walkProx = max(0.0, 1.0 - dCached.deerDist / 18.0)
+            let grazeProx = max(0.0, 1.0 - dCached.deerDist / 12.0)
+            for i in 0..<n {
+                st.t += invSr
+                var sig: Float = 0.0
+                let w = fastWhite(&st.rng)
+                st.rustleLP += 0.14 * (w - st.rustleLP)
+                let hp = w - st.rustleLP
+
+                // Soft mossy grass brush + rhythmic hoof cadence when deer strolls through meadow
+                let targetRustle: Float = walking ? walkProx * 0.095 : 0.0
+                st.rustleEnv += 0.0015 * (targetRustle - st.rustleEnv)
+                if st.rustleEnv > 0.0006 {
+                    let stride = 0.45 + 0.55 * max(0.0, sinf(st.t * 8.2))
+                    sig += hp * st.rustleEnv * stride
+                }
+
+                // Delicate intermittent meadow-grass nibble when standing near a grazing deer
+                if grazing {
+                    st.grazeTimer -= invSr
+                    if st.grazeTimer <= 0 {
+                        st.grazeEnv = grazeProx * 0.055
+                        st.grazeTimer = 0.9 + Float(st.rng & 0xFF) / 255.0 * 1.9
+                    }
+                }
+                if st.grazeEnv > 0.0006 {
+                    sig += hp * st.grazeEnv
+                    st.grazeEnv *= 0.9991
+                }
+                out[i] = max(-0.85, min(0.85, sig))
+            }
+            dState.pointee = st
+            return noErr
+        }
+
+        // 5. Meadow Life (Night Crickets & Soft Ground Footsteps) Emitter
         let mState = meadowState
         var mCached = SpatialAudioSnapshot()
         let mNode = AVAudioSourceNode(format: monoFormat) { isSilence, _, frameCount, audioBufferList -> OSStatus in
@@ -428,16 +518,14 @@ final class AmbientAudioEngine {
             }
             let n = Int(frameCount)
             let wantCrickets = mCached.nightFactor > 0.12
-            let wantDeer = mCached.deerWalking && mCached.deerDist < 16.0
             let wantSteps = !mCached.flying && mCached.moveSpeed > 0.35
-            if mCached.muted || (!wantCrickets && !wantDeer && !wantSteps && mState.pointee.stepEnv < 0.001 && mState.pointee.smoothNight < 0.005) {
+            if mCached.muted || (!wantCrickets && !wantSteps && mState.pointee.stepEnv < 0.001 && mState.pointee.smoothNight < 0.005) {
                 isSilence.pointee = true
                 memset(out, 0, n * MemoryLayout<Float>.size)
                 return noErr
             }
 
             var st = mState.pointee
-            let deerProximity = max(0.0, 1.0 - mCached.deerDist / 16.0)
             let stepRate = min(mCached.moveSpeed * 0.56, 2.6) // steps per second
 
             for i in 0..<n {
@@ -458,15 +546,6 @@ final class AmbientAudioEngine {
                     if st.cPhase3 > 628.3185 { st.cPhase3 -= 628.3185 }
                     let cr = (sinf(st.cPhase1) * p1 + sinf(st.cPhase2) * p2 * 0.72 + sinf(st.cPhase3) * p3 * 0.55)
                     sig += cr * 0.022 * st.smoothNight
-                }
-
-                // Soft mossy grass rustle when near a strolling deer
-                if wantDeer || st.rustleEnv > 0.002 {
-                    let targetEnv: Float = wantDeer ? deerProximity * 0.08 : 0.0
-                    st.rustleEnv += 0.0015 * (targetEnv - st.rustleEnv)
-                    let w = fastWhite(&st.rng)
-                    st.rustleLP += 0.14 * (w - st.rustleLP)
-                    sig += (w - st.rustleLP) * st.rustleEnv * (0.65 + 0.35 * sinf(st.t * 9.5))
                 }
 
                 // Subtle soft pine-needle/moss footsteps while walking
@@ -496,18 +575,21 @@ final class AmbientAudioEngine {
         configureEmitter(rNode, algorithm: algo, reverbBlend: 0.09, occlusion: 0.0)
         configureEmitter(wNode, algorithm: algo, reverbBlend: 0.04, occlusion: 0.0)
         configureEmitter(bNode, algorithm: algo, reverbBlend: 0.26, occlusion: 0.0)
+        configureEmitter(dNode, algorithm: algo, reverbBlend: 0.08, occlusion: 0.0)
         configureEmitter(mNode, algorithm: algo, reverbBlend: 0.10, occlusion: 0.0)
 
-        // Attach & connect all 4 mono 3D emitters -> AVAudioEnvironmentNode -> mainMixerNode
+        // Attach & connect all 5 mono 3D emitters -> AVAudioEnvironmentNode -> mainMixerNode
         engine.attach(environment)
         engine.attach(rNode)
         engine.attach(wNode)
         engine.attach(bNode)
+        engine.attach(dNode)
         engine.attach(mNode)
 
         engine.connect(rNode, to: environment, format: monoFormat)
         engine.connect(wNode, to: environment, format: monoFormat)
         engine.connect(bNode, to: environment, format: monoFormat)
+        engine.connect(dNode, to: environment, format: monoFormat)
         engine.connect(mNode, to: environment, format: monoFormat)
         engine.connect(environment, to: engine.mainMixerNode, format: nil)
 
@@ -519,6 +601,7 @@ final class AmbientAudioEngine {
             riverNode = rNode
             windNode = wNode
             wildlifeNode = bNode
+            deerNode = dNode
             meadowNode = mNode
             isStarted = true
             startHeadphoneMotionIfAvailable()
@@ -588,10 +671,11 @@ final class AmbientAudioEngine {
             self.headRot = m
             let changed = !self.headTrackingLive
             self.headTrackingLive = true
+            let active = self.headTrackingEnabled
             os_unfair_lock_unlock(hLock)
             if changed {
                 DispatchQueue.main.async {
-                    self.onHeadTrackingChanged?(true)
+                    self.onHeadTrackingChanged?(active)
                 }
             }
         }
@@ -649,7 +733,7 @@ final class AmbientAudioEngine {
         var outUp = AVAudio3DVector(x: ux, y: uy, z: uz)
 
         os_unfair_lock_lock(headLock)
-        let useHead = headTrackingLive
+        let useHead = headTrackingLive && headTrackingEnabled
         let m = headRot
         os_unfair_lock_unlock(headLock)
 
@@ -680,12 +764,13 @@ final class AmbientAudioEngine {
                 up: outUp
             )
 
-            // 1. River rapids anchored to exact nearest river surface point in 3D space
+            // 1. River rapids anchored to exact nearest river surface point with physical hill occlusion
             riverNode?.position = AVAudio3DPoint(
                 x: t.river_pos.0,
                 y: t.river_pos.1,
                 z: t.river_pos.2
             )
+            riverNode?.occlusion = -max(0.0, min(1.0, t.river_occlusion)) * 18.0
 
             // 2. Wind anchored upwind in the pine canopy relative to listener
             windNode?.position = AVAudio3DPoint(
@@ -701,14 +786,21 @@ final class AmbientAudioEngine {
                 z: t.bird_pos.2
             )
 
-            // 4. Meadow crickets/deer anchored at deer/bank, or directly underfoot when walking
-            if !t.flying && t.move_speed > 0.35 && t.night_factor < 0.35 {
+            // 4. Living deer anchored independently at live 3D deer world position
+            deerNode?.position = AVAudio3DPoint(
+                x: t.deer_pos.0,
+                y: t.deer_pos.1,
+                z: t.deer_pos.2
+            )
+
+            // 5. Meadow footsteps directly underfoot when walking, or nearby grass bed for crickets
+            if !t.flying && t.move_speed > 0.35 {
                 meadowNode?.position = AVAudio3DPoint(x: cx, y: cy - 1.5, z: cz)
             } else {
                 meadowNode?.position = AVAudio3DPoint(
-                    x: t.deer_pos.0,
-                    y: t.deer_pos.1,
-                    z: t.deer_pos.2
+                    x: cx + t.cam_forward.0 * 4.5,
+                    y: cy - 1.2,
+                    z: cz + t.cam_forward.2 * 4.5
                 )
             }
         }
@@ -728,6 +820,7 @@ final class AmbientAudioEngine {
 
         os_unfair_lock_lock(unfairLock)
         sharedSnapshot.pointee.riverDist = t.river_dist_m
+        sharedSnapshot.pointee.riverOcclusion = t.river_occlusion
         sharedSnapshot.pointee.windGust = t.wind_gust
         sharedSnapshot.pointee.altitude = t.altitude_m
         sharedSnapshot.pointee.dayFactor = t.day_factor
@@ -738,7 +831,9 @@ final class AmbientAudioEngine {
         sharedSnapshot.pointee.deerDist = dDist
         sharedSnapshot.pointee.flying = t.flying
         sharedSnapshot.pointee.birdIsSongbird = t.bird_is_songbird
+        sharedSnapshot.pointee.birdFlapping = t.bird_flapping
         sharedSnapshot.pointee.deerWalking = t.deer_walking
+        sharedSnapshot.pointee.deerState = t.deer_state
         os_unfair_lock_unlock(unfairLock)
     }
 
@@ -746,6 +841,16 @@ final class AmbientAudioEngine {
         os_unfair_lock_lock(unfairLock)
         sharedSnapshot.pointee.muted = isMuted
         os_unfair_lock_unlock(unfairLock)
+    }
+
+    func setHeadTrackingEnabled(_ enabled: Bool) {
+        os_unfair_lock_lock(headLock)
+        headTrackingEnabled = enabled
+        let active = enabled && headTrackingLive
+        os_unfair_lock_unlock(headLock)
+        DispatchQueue.main.async { [weak self] in
+            self?.onHeadTrackingChanged?(active)
+        }
     }
 
     func stop() {
@@ -757,7 +862,7 @@ final class AmbientAudioEngine {
         observers.removeAll()
         headphoneMotion.stopDeviceMotionUpdates()
         engine.stop()
-        for node in [riverNode, windNode, wildlifeNode, meadowNode] {
+        for node in [riverNode, windNode, wildlifeNode, deerNode, meadowNode] {
             if let n = node {
                 engine.detach(n)
             }
@@ -766,6 +871,7 @@ final class AmbientAudioEngine {
         riverNode = nil
         windNode = nil
         wildlifeNode = nil
+        deerNode = nil
         meadowNode = nil
     }
 }

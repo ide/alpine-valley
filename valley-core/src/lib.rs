@@ -19,15 +19,16 @@ use exact_game_core::{Identity, Settings, Sim, Size, View, ViewId};
 use exact_game_post::Post;
 use exact_game_render_core::{PassTarget, Renderer, ScheduledPass};
 use exact_game_upscale::{
-    invert_mat4, BilinearPass, CameraMotionPass, ComputePassHandles, FilmicToneMapPass,
-    Fsr3FrameBindings, Fsr3Params, Fsr3Pass, Fsr3PipelineHandles, HistoryTracker, JitterFrame,
-    QualityPreset, UpscaleConfig,
+    invert_mat4, BilinearPass, CameraMotionPass, ComputePassHandles, EdrToneMapPass,
+    FilmicToneMapPass, Fsr3FrameBindings, Fsr3Params, Fsr3Pass, Fsr3PipelineHandles,
+    HistoryTracker, JitterFrame, QualityPreset, UpscaleConfig,
 };
 use exact_gpu_device::{
     Capabilities, Command, Device, Format, Frame, Handle, PresentTarget, ReplyBody, SampleCount,
     Size as GpuSize, SubmissionId, SurfaceId, Texture, TextureDesc, TextureUsage, TextureView,
 };
 use exact_gpu_wgpu::{WgpuDevice, Windows};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::ptr::NonNull;
@@ -42,7 +43,7 @@ const T_DILATED_MV: usize = 3;
 const T_DILATED_DEPTH_A: usize = 4;
 const T_DILATED_DEPTH_B: usize = 5;
 const T_UPSCALED_HDR: usize = 6;
-const T_FINAL_LDR: usize = 7;
+const T_FINAL_OUT: usize = 7;
 const T_WATER_COL: usize = 8;
 const T_REACT: usize = 9;
 const T_SKY_COL: usize = 10;
@@ -61,6 +62,7 @@ impl DynamicTargets {
     fn create(
         render_size: [u32; 2],
         display_size: [u32; 2],
+        edr_output: bool,
         generation: u32,
         commands: &mut Vec<Command>,
     ) -> Self {
@@ -76,6 +78,11 @@ impl DynamicTargets {
         };
         let rw = TextureUsage::TEXTURE_BINDING | TextureUsage::STORAGE_BINDING;
         let rw_copy = rw | TextureUsage::COPY_SRC;
+        let out_format = if edr_output {
+            Format::Rgba16Float
+        } else {
+            Format::Rgba8Unorm
+        };
         let specs: [(usize, GpuSize, Format, TextureUsage); TARGET_COUNT] = [
             (T_MV, r, Format::Rgba16Float, rw),
             (T_HIST_A, d, Format::Rgba16Float, rw_copy),
@@ -85,9 +92,9 @@ impl DynamicTargets {
             (T_DILATED_DEPTH_B, r, Format::R32Float, rw),
             (T_UPSCALED_HDR, d, Format::Rgba16Float, rw_copy),
             (
-                T_FINAL_LDR,
+                T_FINAL_OUT,
                 d,
-                Format::Rgba8Unorm,
+                out_format,
                 rw_copy | TextureUsage::RENDER_ATTACHMENT,
             ),
             (T_WATER_COL, r, Format::Rgba16Float, rw_copy),
@@ -189,9 +196,12 @@ pub struct ValleyFrameTelemetry {
     pub bird_vel: [f32; 3],
     pub deer_pos: [f32; 3],
     pub wind_dir: [f32; 2],
+    pub river_occlusion: f32,
     pub flying: bool,
     pub bird_is_songbird: bool,
+    pub bird_flapping: bool,
     pub deer_walking: bool,
+    pub deer_state: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,18 +211,34 @@ pub enum UpscaleMode {
     Native,
 }
 
+/// Output display transfer mode: 8-bit sRGB SDR (`FilmicToneMapPass`) or linear extended-dynamic-range
+/// float16 (`EdrToneMapPass` with peak display headroom multiplier >= 1.0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutputMode {
+    Sdr,
+    Edr { headroom: f32 },
+}
+
+const STARTUP_UPLOAD_BUDGET_BYTES: u32 = 32 * 1024 * 1024;
+const STREAM_FRAME_UPLOAD_BUDGET_BYTES: u32 = 8 * 1024 * 1024;
+
 pub struct ValleyEngine {
     gpu: WgpuDevice,
     sim: Sim,
     view: View,
     renderer: Renderer,
+    anim_assets: exact_game_3d::ModelAssets<exact_game_3d::Animated>,
+    pack: Option<ValleyPack>,
+    pending_groups: VecDeque<&'static str>,
     arrival: Option<exact_game_3d::ModelArrival<exact_game_3d::Animated>>,
     sky_pass: NightSkyCloudsPass,
     water_pass: DecimaWaterPass,
     cam_mv: CameraMotionPass,
     bilinear: BilinearPass,
     fsr3: Fsr3Pass,
-    tonemap: FilmicToneMapPass,
+    tonemap: Option<FilmicToneMapPass>,
+    edr_tonemap: Option<EdrToneMapPass>,
+    output_mode: OutputMode,
     upscale_mode: UpscaleMode,
     targets: DynamicTargets,
     history: HistoryTracker,
@@ -227,6 +253,35 @@ pub struct ValleyEngine {
     pub state: ValleyState,
 }
 
+fn begin_asset_group(
+    assets: &exact_game_3d::ModelAssets<exact_game_3d::Animated>,
+    pack: &ValleyPack,
+    group_name: &str,
+    budget: u32,
+) -> Result<Option<exact_game_3d::ModelArrival<exact_game_3d::Animated>>, String> {
+    let mut arrival = match assets.group(group_name, budget) {
+        Ok(a) => a,
+        // Backward compatibility: legacy single-group vpaks only define "start".
+        Err(_) if group_name != "start" => return Ok(None),
+        Err(e) => return Err(format!("assets.group({group_name}): {e:?}")),
+    };
+    loop {
+        let waiting: Vec<u64> = arrival.wanted().collect();
+        if waiting.is_empty() {
+            break;
+        }
+        for digest in waiting {
+            let bytes = pack
+                .record_bytes(digest)?
+                .ok_or_else(|| format!("missing record digest {digest} for group {group_name}"))?;
+            arrival
+                .record(digest, bytes)
+                .map_err(|e| format!("arrival.record({group_name}): {e:?}"))?;
+        }
+    }
+    Ok(Some(arrival))
+}
+
 impl ValleyEngine {
     pub fn new(
         vpak_path: &Path,
@@ -235,7 +290,15 @@ impl ValleyEngine {
         gpu: WgpuDevice,
         windowed: bool,
     ) -> Result<Self, String> {
-        Self::new_with_mode(vpak_path, ibl_path, display_size, gpu, windowed, UpscaleMode::Fsr3)
+        Self::new_with_options(
+            vpak_path,
+            ibl_path,
+            display_size,
+            gpu,
+            windowed,
+            UpscaleMode::Fsr3,
+            OutputMode::Sdr,
+        )
     }
 
     pub fn new_with_mode(
@@ -246,9 +309,33 @@ impl ValleyEngine {
         windowed: bool,
         upscale_mode: UpscaleMode,
     ) -> Result<Self, String> {
+        Self::new_with_options(
+            vpak_path,
+            ibl_path,
+            display_size,
+            gpu,
+            windowed,
+            upscale_mode,
+            OutputMode::Sdr,
+        )
+    }
+
+    pub fn new_with_options(
+        vpak_path: &Path,
+        ibl_path: &Path,
+        display_size: [u32; 2],
+        gpu: WgpuDevice,
+        windowed: bool,
+        upscale_mode: UpscaleMode,
+        output_mode: OutputMode,
+    ) -> Result<Self, String> {
         let t_load = Instant::now();
         let pack = ValleyPack::load(vpak_path)?;
-        eprintln!("VALLEY: loaded vpak in {:.0}ms", t_load.elapsed().as_secs_f64() * 1000.0);
+        eprintln!(
+            "VALLEY: indexed vpak ({} records) in {:.0}ms",
+            pack.record_count(),
+            t_load.elapsed().as_secs_f64() * 1000.0
+        );
         let ibl_bytes = std::fs::read(ibl_path).map_err(|e| format!("read ibl: {e}"))?;
         let env_map = EnvironmentMap::from_bytes(&ibl_bytes).map_err(|e| format!("ibl: {e:?}"))?;
 
@@ -274,37 +361,53 @@ impl ValleyEngine {
         renderer.add(solids);
         renderer.add(Post::builtins().lit());
 
-        // Move record Vecs directly into arrival without cloning ~180 MB of memory!
-        let mut records = pack.records;
-        let mut arrival = anim_state
-            .assets()
-            .group("start", 32 * 1024 * 1024)
-            .map_err(|e| format!("assets.group: {e:?}"))?;
-        loop {
-            let waiting: Vec<u64> = arrival.wanted().collect();
-            if waiting.is_empty() {
-                break;
-            }
-            for digest in waiting {
-                let bytes = records
-                    .remove(&digest)
-                    .ok_or_else(|| format!("missing record digest {digest}"))?;
-                arrival
-                    .record(digest, bytes)
-                    .map_err(|e| format!("arrival.record: {e:?}"))?;
-            }
-        }
-        drop(records);
-        let done_immediately = arrival
-            .step(&mut renderer)
-            .map_err(|e| format!("arrival.step: {e:?}"))?;
-        let pending_arrival = if done_immediately { None } else { Some(arrival) };
-
-        let mut initial_state = ValleyState::default();
-        initial_state.display_size = display_size;
+        let initial_state = ValleyState {
+            display_size,
+            ..ValleyState::default()
+        };
         let mut sim = Sim::new::<LivingValley>(initial_state, 1, Identity::default())
             .map_err(|e| format!("Sim::new: {e:?}"))?;
         populate_living_valley(&mut sim, &pack.clusters, &pack.clips);
+
+        let anim_assets = anim_state.assets().clone();
+        // Stream "start" (terrain, rocks, hero trees, fauna) first so frame 0 is immediately
+        // playable, then stream "forest" and "undergrowth" progressively over subsequent frames.
+        let mut pending_arrival = begin_asset_group(
+            &anim_assets,
+            &pack,
+            "start",
+            STARTUP_UPLOAD_BUDGET_BYTES,
+        )?;
+        if let Some(arr) = &mut pending_arrival {
+            let done_immediately = arr
+                .step(&mut renderer)
+                .map_err(|e| format!("arrival.step(start): {e:?}"))?;
+            if done_immediately {
+                pending_arrival = None;
+            } else {
+                arr.bound(STREAM_FRAME_UPLOAD_BUDGET_BYTES);
+            }
+        }
+        let mut pending_groups = VecDeque::from(["forest", "undergrowth"]);
+        let mut pack_holder = Some(pack);
+        if pending_arrival.is_none() {
+            while let Some(next_group) = pending_groups.pop_front() {
+                if let Some(pack_ref) = &pack_holder
+                    && let Some(arr) = begin_asset_group(
+                        &anim_assets,
+                        pack_ref,
+                        next_group,
+                        STREAM_FRAME_UPLOAD_BUDGET_BYTES,
+                    )?
+                {
+                    pending_arrival = Some(arr);
+                    break;
+                }
+            }
+            if pending_arrival.is_none() {
+                pack_holder = None;
+            }
+        }
 
         let mut view = View::new(
             ViewId(0),
@@ -326,6 +429,7 @@ impl ValleyEngine {
             .map_err(|e| format!("resolve: {e:?}"))?
             .render_size;
 
+        let is_edr = matches!(output_mode, OutputMode::Edr { .. });
         let mut setup = Frame {
             commands: Vec::new(),
             bytes: Vec::new(),
@@ -338,12 +442,19 @@ impl ValleyEngine {
         CameraMotionPass::emit_setup(mv_h, &mut setup.commands, &mut setup.bytes);
         let bi_h = compute_handles(9100);
         BilinearPass::emit_setup(bi_h, &mut setup.commands, &mut setup.bytes);
-        let tm_h = compute_handles(9200);
-        FilmicToneMapPass::emit_setup(tm_h, &mut setup.commands, &mut setup.bytes);
+        let (tonemap, edr_tonemap) = if is_edr {
+            let edr_h = compute_handles(9200);
+            EdrToneMapPass::emit_setup(edr_h, &mut setup.commands, &mut setup.bytes);
+            (None, Some(EdrToneMapPass::new(edr_h)))
+        } else {
+            let tm_h = compute_handles(9200);
+            FilmicToneMapPass::emit_setup(tm_h, &mut setup.commands, &mut setup.bytes);
+            (Some(FilmicToneMapPass::new(tm_h)), None)
+        };
         let fsr_h = fsr3_handles(9400);
         Fsr3Pass::emit_setup(fsr_h, &mut setup.commands, &mut setup.bytes);
 
-        let targets = DynamicTargets::create(rsize, display_size, 1, &mut setup.commands);
+        let targets = DynamicTargets::create(rsize, display_size, is_edr, 1, &mut setup.commands);
         let fsr3 = Fsr3Pass::new(
             fsr_h,
             Handle::new(0x8210, 1),
@@ -375,13 +486,18 @@ impl ValleyEngine {
             sim,
             view,
             renderer,
+            anim_assets,
+            pack: pack_holder,
+            pending_groups,
             arrival: pending_arrival,
             sky_pass: NightSkyCloudsPass::new(sky_h),
             water_pass: DecimaWaterPass::new(water_h),
             cam_mv: CameraMotionPass::new(mv_h),
             bilinear: BilinearPass::new(bi_h),
             fsr3,
-            tonemap: FilmicToneMapPass::new(tm_h),
+            tonemap,
+            edr_tonemap,
+            output_mode,
             upscale_mode,
             targets,
             history: HistoryTracker::default(),
@@ -395,6 +511,22 @@ impl ValleyEngine {
             pending_reset: true,
             state: initial_state,
         })
+    }
+
+    /// Returns `true` once all progressive asset groups (`start`, `forest`, `undergrowth`) are
+    /// uploaded to the GPU and the compressed `valley.vpak` backing buffer has been freed.
+    pub fn streaming_complete(&self) -> bool {
+        self.arrival.is_none() && self.pending_groups.is_empty()
+    }
+
+    /// Updates the display EDR peak headroom multiplier (clamped to `1.0..=16.0`) when running in
+    /// [`OutputMode::Edr`].
+    pub fn set_edr_headroom(&mut self, headroom: f32) {
+        if let OutputMode::Edr { headroom: h } = &mut self.output_mode
+            && headroom.is_finite()
+        {
+            *h = headroom.clamp(1.0, 16.0);
+        }
     }
 
     pub fn teleport_eye(&mut self, eye: [f32; 3], yaw: f32, pitch: f32, flying: bool) {
@@ -420,15 +552,20 @@ impl ValleyEngine {
         if [w, h] == self.targets.display_size {
             return;
         }
-        let cfg = UpscaleConfig::new([w, h], QualityPreset::Quality);
+        let preset = match self.upscale_mode {
+            UpscaleMode::Native => QualityPreset::Native,
+            UpscaleMode::Fsr3 | UpscaleMode::Bilinear => QualityPreset::Quality,
+        };
+        let cfg = UpscaleConfig::new([w, h], preset);
         let rsize = cfg.resolve().unwrap().render_size;
+        let is_edr = matches!(self.output_mode, OutputMode::Edr { .. });
         let mut frame = Frame {
             commands: Vec::new(),
             bytes: Vec::new(),
         };
         self.targets.destroy(&mut frame.commands);
         let next_gen = self.targets.generation + 1;
-        self.targets = DynamicTargets::create(rsize, [w, h], next_gen, &mut frame.commands);
+        self.targets = DynamicTargets::create(rsize, [w, h], is_edr, next_gen, &mut frame.commands);
         self.submission_id += 1;
         self.gpu.submit(SubmissionId(self.submission_id), &frame);
         let _ = wait_committed(&mut self.gpu, false);
@@ -441,7 +578,7 @@ impl ValleyEngine {
                 },
             );
         }
-        // Keep Fsr3Pass bound to the freshly created DynamicTargets after resize
+        // Keep Fsr3Pass bound to all freshly created DynamicTargets after resize
         self.fsr3 = Fsr3Pass::new(
             fsr3_handles(9400),
             Handle::new(0x8210, 1),
@@ -469,12 +606,46 @@ impl ValleyEngine {
         readback_ldr: bool,
     ) -> (ValleyFrameTelemetry, Option<Vec<u8>>) {
         let t0 = Instant::now();
-        // Stream next 24 MB chunk of baked GPU assets until all models & textures are resident
-        if let Some(arr) = &mut self.arrival {
-            if arr.step(&mut self.renderer).unwrap_or(true) {
-                self.arrival = None;
-                eprintln!("VALLEY: all GPU assets resident at frame {}", self.frame_index);
+        // Stream next bounded chunk (8 MB/frame) of baked GPU assets across progressive groups
+        // ("start" -> "forest" -> "undergrowth") and free compressed vpak RAM once resident.
+        if let Some(arr) = &mut self.arrival
+            && arr.step(&mut self.renderer).unwrap_or(true)
+        {
+            self.arrival = None;
+        }
+        if self.arrival.is_none() && !self.pending_groups.is_empty() {
+            while let Some(next_group) = self.pending_groups.pop_front() {
+                if let Some(pack_ref) = &self.pack {
+                    match begin_asset_group(
+                        &self.anim_assets,
+                        pack_ref,
+                        next_group,
+                        STREAM_FRAME_UPLOAD_BUDGET_BYTES,
+                    ) {
+                        Ok(Some(arr)) => {
+                            self.arrival = Some(arr);
+                            break;
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            diag_log(&format!("VALLEY_STREAM_GROUP_ERR ({next_group}): {e}"));
+                        }
+                    }
+                }
             }
+            if self.arrival.is_none() && self.pending_groups.is_empty() && self.pack.is_some() {
+                self.pack = None;
+                eprintln!(
+                    "VALLEY: all progressive GPU asset groups resident at frame {}",
+                    self.frame_index
+                );
+            }
+        } else if self.arrival.is_none() && self.pack.is_some() {
+            self.pack = None;
+            eprintln!(
+                "VALLEY: all progressive GPU asset groups resident at frame {}",
+                self.frame_index
+            );
         }
         let clamped_dt = dt_sec.clamp(0.0, 0.1);
         self.accum_sec += clamped_dt;
@@ -733,31 +904,54 @@ impl ValleyEngine {
             }
         };
 
-        // 4. Painterly Filmic tone mapping + selective vibrance
-        self.tonemap
-            .emit_dispatch(
-                dsize,
-                light.exposure_stops,
-                Handle::new(bg_base + 4, 1),
-                tonemap_src,
-                self.targets.view[T_FINAL_LDR],
-                910,
-                &mut frame.commands,
-                &mut frame.bytes,
-            )
-            .unwrap();
+        // 4. Painterly Filmic tone mapping (SDR sRGB8) or Extended Dynamic Range (EDR float16)
+        match self.output_mode {
+            OutputMode::Sdr => {
+                self.tonemap
+                    .as_ref()
+                    .expect("SDR FilmicToneMapPass")
+                    .emit_dispatch(
+                        dsize,
+                        light.exposure_stops,
+                        Handle::new(bg_base + 4, 1),
+                        tonemap_src,
+                        self.targets.view[T_FINAL_OUT],
+                        910,
+                        &mut frame.commands,
+                        &mut frame.bytes,
+                    )
+                    .unwrap();
+            }
+            OutputMode::Edr { headroom } => {
+                self.edr_tonemap
+                    .as_ref()
+                    .expect("EDR EdrToneMapPass")
+                    .emit_dispatch(
+                        dsize,
+                        light.exposure_stops,
+                        headroom.clamp(1.0, 16.0),
+                        Handle::new(bg_base + 4, 1),
+                        tonemap_src,
+                        self.targets.view[T_FINAL_OUT],
+                        910,
+                        &mut frame.commands,
+                        &mut frame.bytes,
+                    )
+                    .unwrap();
+            }
+        }
 
         if self.windowed {
             frame.commands.push(Command::Present {
                 target: PresentTarget::Surface {
                     surface: SurfaceId(0),
-                    texture: self.targets.tex[T_FINAL_LDR],
+                    texture: self.targets.tex[T_FINAL_OUT],
                 },
             });
         }
         if readback_ldr {
             frame.commands.push(Command::ReadTexture {
-                texture: self.targets.tex[T_FINAL_LDR],
+                texture: self.targets.tex[T_FINAL_OUT],
                 into: 1,
             });
         }
@@ -819,9 +1013,12 @@ impl ValleyEngine {
             bird_vel: self.state.nearest_bird_vel,
             deer_pos: self.state.nearest_deer_pos,
             wind_dir: self.state.wind_dir,
+            river_occlusion: spatial.river_occlusion,
             flying: self.state.flying,
             bird_is_songbird: self.state.nearest_bird_songbird,
+            bird_flapping: self.state.nearest_bird_flapping,
             deer_walking: self.state.nearest_deer_walking,
+            deer_state: self.state.nearest_deer_state,
         };
         (telem, ldr_bytes)
     }
@@ -851,6 +1048,7 @@ fn wait_committed(gpu: &mut WgpuDevice, expect_readback: bool) -> Option<Vec<u8>
                     diag_log(&format!("VALLEY_GPU_FAULT cmd={command_index:?}: {reason}"));
                     committed = true;
                 }
+                ReplyBody::PassTime { .. } => {}
                 other => {
                     diag_log(&format!("VALLEY_GPU_OTHER: {other:?}"));
                 }
@@ -899,6 +1097,8 @@ pub struct ValleyHandle {
     engine: ValleyEngine,
 }
 
+/// # Safety
+/// `ui_view` must be a valid UIKit `UIView` pointer (`__bridge void *`) on the main UI thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_create_gpu_uikit(
     ui_view: *mut c_void,
@@ -941,6 +1141,8 @@ pub unsafe extern "C" fn valley_create_gpu_uikit(
     })
 }
 
+/// # Safety
+/// `gpu` must be null or a pointer previously returned by [`valley_create_gpu_uikit`] not yet consumed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_destroy_gpu(gpu: *mut ValleyGpu) {
     if !gpu.is_null() {
@@ -949,6 +1151,9 @@ pub unsafe extern "C" fn valley_destroy_gpu(gpu: *mut ValleyGpu) {
     }
 }
 
+/// # Safety
+/// `gpu` must be a pointer returned by [`valley_create_gpu_uikit`]; `vpak_path` and `ibl_path`
+/// must be valid null-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_create_from_gpu(
     gpu: *mut ValleyGpu,
@@ -989,6 +1194,9 @@ pub unsafe extern "C" fn valley_create_from_gpu(
     })
 }
 
+/// # Safety
+/// `ui_view` must be a valid UIKit `UIView` pointer on the main thread; `vpak_path` and `ibl_path`
+/// must be valid null-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_create_uikit(
     ui_view: *mut c_void,
@@ -1004,6 +1212,8 @@ pub unsafe extern "C" fn valley_create_uikit(
     unsafe { valley_create_from_gpu(gpu, vpak_path, ibl_path, width, height) }
 }
 
+/// # Safety
+/// `handle` must be null or a valid handle returned by [`valley_create_from_gpu`] / [`valley_create_uikit`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_resize(handle: *mut ValleyHandle, width: u32, height: u32) {
     if let Some(h) = unsafe { handle.as_mut() } {
@@ -1011,6 +1221,8 @@ pub unsafe extern "C" fn valley_resize(handle: *mut ValleyHandle, width: u32, he
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`; `out_telemetry` must be null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_frame(
     handle: *mut ValleyHandle,
@@ -1025,6 +1237,8 @@ pub unsafe extern "C" fn valley_frame(
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_look_delta(handle: *mut ValleyHandle, dyaw: f32, dpitch: f32) {
     if let Some(h) = unsafe { handle.as_mut() } {
@@ -1033,6 +1247,8 @@ pub unsafe extern "C" fn valley_look_delta(handle: *mut ValleyHandle, dyaw: f32,
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_set_move(
     handle: *mut ValleyHandle,
@@ -1047,6 +1263,8 @@ pub unsafe extern "C" fn valley_set_move(
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_set_fly(handle: *mut ValleyHandle, flying: bool) {
     if let Some(h) = unsafe { handle.as_mut() } {
@@ -1058,6 +1276,8 @@ pub unsafe extern "C" fn valley_set_fly(handle: *mut ValleyHandle, flying: bool)
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_set_hour(handle: *mut ValleyHandle, hour: f32) {
     if let Some(h) = unsafe { handle.as_mut() } {
@@ -1065,6 +1285,8 @@ pub unsafe extern "C" fn valley_set_hour(handle: *mut ValleyHandle, hour: f32) {
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_set_time_paused(handle: *mut ValleyHandle, paused: bool) {
     if let Some(h) = unsafe { handle.as_mut() } {
@@ -1072,6 +1294,8 @@ pub unsafe extern "C" fn valley_set_time_paused(handle: *mut ValleyHandle, pause
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_set_gyro(
     handle: *mut ValleyHandle,
@@ -1084,6 +1308,8 @@ pub unsafe extern "C" fn valley_set_gyro(
     }
 }
 
+/// # Safety
+/// `handle` must be null or a valid `ValleyHandle` not yet destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valley_destroy(handle: *mut ValleyHandle) {
     if !handle.is_null() {

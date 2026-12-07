@@ -154,8 +154,11 @@ pub struct ValleyState {
     pub nearest_bird_pos: [f32; 3],
     pub nearest_bird_vel: [f32; 3],
     pub nearest_bird_songbird: bool,
+    pub nearest_bird_flapping: bool,
     pub nearest_deer_pos: [f32; 3],
     pub nearest_deer_walking: bool,
+    /// 0 = grazing, 1 = idle/scanning, 2 = walking
+    pub nearest_deer_state: u8,
 }
 
 impl Default for ValleyState {
@@ -187,8 +190,10 @@ impl Default for ValleyState {
             nearest_bird_pos: [0.0, 14.0, 10.0],
             nearest_bird_vel: [0.0, 0.0, 0.0],
             nearest_bird_songbird: true,
+            nearest_bird_flapping: true,
             nearest_deer_pos: [-12.0, 1.5, 4.0],
             nearest_deer_walking: false,
+            nearest_deer_state: 0,
         }
     }
 }
@@ -323,6 +328,7 @@ impl Game for LivingValley {
         let mut best_deer_d2 = f32::MAX;
         let mut best_deer_pos = [eye.x - 12.0, eye.y, eye.z + 10.0];
         let mut best_deer_walk = false;
+        let mut best_deer_state = 0u8;
         world
             .query::<(&mut Transform, &mut Deer, &mut Playing)>()
             .for_each(|(mut tf, mut deer, mut playing)| {
@@ -424,6 +430,7 @@ impl Game for LivingValley {
                     best_deer_d2 = d2;
                     best_deer_pos = [p.x, p.y + 0.6, p.z];
                     best_deer_walk = deer.state == 2;
+                    best_deer_state = deer.state;
                 }
             });
 
@@ -433,6 +440,7 @@ impl Game for LivingValley {
         let mut best_bird_pos = [eye.x + 6.0, eye.y + 12.0, eye.z + 12.0];
         let mut best_bird_vel = [0.0_f32; 3];
         let mut best_bird_song = true;
+        let mut best_bird_flap = false;
         world
             .query::<(&mut Transform, &mut Bird, &mut Playing)>()
             .for_each(|(mut tf, mut b, mut playing)| {
@@ -475,6 +483,7 @@ impl Game for LivingValley {
                     best_bird_pos = [x, y, z];
                     best_bird_vel = [vx, 0.0, vz];
                     best_bird_song = b.is_songbird;
+                    best_bird_flap = b.flapping;
                 }
             });
 
@@ -482,9 +491,11 @@ impl Game for LivingValley {
             let mut s = world.resource_mut::<ValleyState>();
             s.nearest_deer_pos = best_deer_pos;
             s.nearest_deer_walking = best_deer_walk;
+            s.nearest_deer_state = best_deer_state;
             s.nearest_bird_pos = best_bird_pos;
             s.nearest_bird_vel = best_bird_vel;
             s.nearest_bird_songbird = best_bird_song;
+            s.nearest_bird_flapping = best_bird_flap;
         }
 
         // 4. Advance GPU skeletal animation clips cleanly via exact-game-clips
@@ -685,6 +696,7 @@ pub fn vertical_fov(display_size: [u32; 2]) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_prop(
     world: &mut World,
     pos: Vec3,
@@ -748,7 +760,8 @@ pub fn populate_living_valley(
         }
 
         // 3. Hero foreground conifers & golden-amber autumn broadleaves swaying gently in the wind
-        let hero_trees: [(&str, f32, f32, f32, f32, f32, i32, f32); 14] = [
+        type HeroTreeSpec = (&'static str, f32, f32, f32, f32, f32, i32, f32);
+        let hero_trees: [HeroTreeSpec; 14] = [
             ("alpine_fir_lod0.glb", -24.5, -9.0, 0.4, 1.12, 0.78, 1, 0.024),
             ("alpine_fir_lod0.glb", -19.5, 7.0, 1.8, 1.18, 0.78, 1, 0.024),
             ("alpine_pine_lod0.glb", 17.5, -7.5, 2.3, 1.10, 0.76, 1, 0.022),
@@ -810,7 +823,8 @@ pub fn populate_living_valley(
         }
 
         // 5. 4 Soaring Owls/Hawks high over the canyon + 6 Alpine Bluebirds skimming the river!
-        let owls: [(f32, f32, f32, f32, f32, f32, f32, f32); 4] = [
+        type BirdOrbitSpec = (f32, f32, f32, f32, f32, f32, f32, f32);
+        let owls: [BirdOrbitSpec; 4] = [
             (2.0, 26.0, 22.0, 16.0, 19.0, 0.24, 0.4, 1.05),
             (-8.0, 42.0, 28.0, 20.0, 23.0, -0.20, 2.2, 1.15),
             (12.0, 18.0, 18.0, 14.0, 15.5, 0.28, 4.1, 0.92),
@@ -843,7 +857,7 @@ pub fn populate_living_valley(
             ));
         }
 
-        let songbirds: [(f32, f32, f32, f32, f32, f32, f32, f32); 6] = [
+        let songbirds: [BirdOrbitSpec; 6] = [
             (1.5, -6.0, 8.5, 11.0, 3.8, 0.62, 0.2, 1.0),
             (-3.0, 4.0, 10.5, 9.0, 4.6, -0.58, 1.5, 0.95),
             (5.0, 14.0, 9.0, 12.0, 4.2, 0.54, 2.9, 1.05),
@@ -900,6 +914,8 @@ pub fn populate_living_valley(
 pub struct SpatialTelemetry {
     pub river_dist: f32,
     pub river_pan: f32,
+    /// Analytical terrain hill/ridge occlusion along line of sight to the river in `[0.0, 1.0]`.
+    pub river_occlusion: f32,
     pub altitude: f32,
     pub day_factor: f32,
     pub night_factor: f32,
@@ -908,6 +924,39 @@ pub struct SpatialTelemetry {
     pub cam_up: [f32; 3],
     pub move_speed: f32,
     pub river_pos: [f32; 3],
+}
+
+/// Estimates acoustic hill/ridge occlusion in `[0.0, 1.0]` along the 3D segment from `from` to `to`
+/// by marching intermediate points against the analytical `terrain_height` surface.
+pub fn compute_terrain_occlusion(from: [f32; 3], to: [f32; 3]) -> f32 {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq < 4.0 {
+        return 0.0;
+    }
+    const SAMPLES: usize = 8;
+    let mut max_block = 0.0_f32;
+    let mut blocked_samples = 0.0_f32;
+    for i in 1..SAMPLES {
+        let t = (i as f32) / (SAMPLES as f32);
+        let sx = from[0] + dx * t;
+        let sy = from[1] + dy * t;
+        let sz = from[2] + dz * t;
+        let terrain_y = terrain_height(sx, sz);
+        let excess = terrain_y - sy;
+        if excess > 0.15 {
+            max_block = max_block.max(excess);
+            blocked_samples += 1.0;
+        }
+    }
+    if max_block <= 0.15 {
+        return 0.0;
+    }
+    let height_factor = smoothstep(0.15, 3.8, max_block);
+    let thickness_factor = (blocked_samples / 3.0).clamp(0.35, 1.0);
+    (height_factor * thickness_factor).clamp(0.0, 1.0)
 }
 
 pub fn compute_audio_telemetry(s: &ValleyState) -> SpatialTelemetry {
@@ -941,6 +990,11 @@ pub fn compute_audio_telemetry(s: &ValleyState) -> SpatialTelemetry {
     )
     .normalize_or_zero();
     let river_pan = to_river.dot(right).clamp(-1.0, 1.0);
+    let cam_pos = [pose.translation.x, pose.translation.y, pose.translation.z];
+    let river_occlusion = compute_terrain_occlusion(
+        cam_pos,
+        [best_river[0], best_river[1] + 0.35, best_river[2]],
+    );
 
     let ground_y = terrain_height(s.eye[0], s.eye[2]).max(WATER_Y);
     let altitude = (s.eye[1] - ground_y).max(0.0);
@@ -951,13 +1005,58 @@ pub fn compute_audio_telemetry(s: &ValleyState) -> SpatialTelemetry {
     SpatialTelemetry {
         river_dist,
         river_pan,
+        river_occlusion,
         altitude,
         day_factor,
         night_factor,
-        cam_pos: [pose.translation.x, pose.translation.y, pose.translation.z],
+        cam_pos,
         cam_forward: [fwd.x, fwd.y, fwd.z],
         cam_up: [up.x, up.y, up.z],
         move_speed,
         river_pos: best_river,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn river_occlusion_is_zero_with_open_line_of_sight_and_positive_behind_bluff() {
+        // Standing right above the river bank looking down at the river surface -> unoccluded
+        let river_z = 0.0_f32;
+        let rx = river_cx(river_z);
+        let bank_x = rx + river_hw(river_z) + 1.5;
+        let bank_y = terrain_height(bank_x, river_z) + 1.75;
+        let clear = compute_terrain_occlusion([bank_x, bank_y, river_z], [rx, WATER_Y + 0.35, river_z]);
+        assert!(
+            clear < 0.05,
+            "open riverbank line of sight should be unoccluded, got {clear}"
+        );
+
+        // Standing low behind the x=-14, z=-22 bluff away from the river -> hill blocks LoS
+        let behind_x = -26.0_f32;
+        let behind_z = -24.0_f32;
+        let behind_y = terrain_height(behind_x, behind_z) + 1.2;
+        let target_rx = river_cx(behind_z);
+        let blocked = compute_terrain_occlusion(
+            [behind_x, behind_y, behind_z],
+            [target_rx, WATER_Y + 0.35, behind_z],
+        );
+        assert!(
+            blocked > 0.25,
+            "hill crest between listener and river should produce occlusion, got {blocked}"
+        );
+    }
+
+    #[test]
+    fn audio_telemetry_reports_bounded_fields() {
+        let state = ValleyState::default();
+        let telem = compute_audio_telemetry(&state);
+        assert!(telem.river_dist.is_finite() && telem.river_dist >= 0.0);
+        assert!((-1.0..=1.0).contains(&telem.river_pan));
+        assert!((0.0..=1.0).contains(&telem.river_occlusion));
+        assert!((0.0..=1.0).contains(&telem.day_factor));
+        assert!((0.0..=1.0).contains(&telem.night_factor));
     }
 }
